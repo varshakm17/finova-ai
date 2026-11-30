@@ -18,7 +18,11 @@ from backend.verification.verification_models import (
     VerificationOutcome,
     VerificationRun,
 )
-from backend.verification.verification_service import VerificationService
+from backend.verification.verification_service import (
+    VerificationService,
+    reconcile_claim_set_status,
+    reconcile_company_verification_status,
+)
 
 __all__ = [
     "ClaimExtractionResult",
@@ -36,6 +40,8 @@ __all__ = [
     "PeriodVerificationDetail",
     "PeriodVerifier",
     "normalize_period",
+    "reconcile_claim_set_status",
+    "reconcile_company_verification_status",
     "VerificationOutcome",
     "VerificationRun",
     "VerificationService",

@@ -7,6 +7,7 @@ period consistency checking, and contradiction detection to render an aggregate 
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from backend.data.storage import Database
 from backend.rag.rag_models import CalculationEvidence, RetrievedEvidence
@@ -219,3 +220,130 @@ class VerificationService:
         if not data:
             return None
         return VerificationRun.model_validate(data)
+
+    def reconcile_company_status(
+        self,
+        claims: list[dict[str, Any] | Any],
+        provenance_failures: int = 0,
+        period_alignment_failures: int = 0,
+    ) -> tuple[str, dict[str, int]]:
+        """Reconcile company report status from audited claims fail-closed."""
+        return reconcile_claim_set_status(
+            claims=claims,
+            provenance_failures=provenance_failures,
+            period_alignment_failures=period_alignment_failures,
+        )
+
+
+def reconcile_company_verification_status(
+    total_claims: int,
+    supported_claims: int,
+    partially_supported_claims: int = 0,
+    unsupported_claims: int = 0,
+    contradicted_claims: int = 0,
+    provenance_failures: int = 0,
+    period_alignment_failures: int = 0,
+    structural_statements: int = 0,
+) -> str:
+    """Deterministically reconcile company-level verification status from audited claim outcomes.
+
+    Strict Fail-Closed Production Rules:
+    1. If any claim is contradicted: 'contradicted' (or 'rejected').
+    2. If there are substantive claims, and ALL substantive claims are supported, and
+       provenance_failures == 0 and period_alignment_failures == 0 and unsupported_claims == 0
+       and partially_supported_claims == 0:
+       returns 'verified'.
+    3. If any substantive claim is unsupported, partially supported, or if there are any
+       provenance or period-alignment failures:
+       returns 'partially_verified' (if at least one substantive claim is supported)
+       or 'unverified' (if zero substantive claims are supported).
+    4. If there are no substantive claims: 'inconclusive'.
+    """
+    substantive_claims = total_claims - structural_statements
+    if contradicted_claims > 0:
+        return "contradicted"
+
+    has_provenance_issue = (provenance_failures > 0) or (period_alignment_failures > 0)
+    has_unsupported_issue = (unsupported_claims > 0) or (partially_supported_claims > 0)
+
+    if (
+        substantive_claims > 0
+        and supported_claims == substantive_claims
+        and not has_provenance_issue
+        and not has_unsupported_issue
+    ):
+        return "verified"
+
+    if supported_claims > 0:
+        return "partially_verified"
+
+    if substantive_claims > 0 or has_provenance_issue or has_unsupported_issue:
+        return "unverified"
+
+    return "inconclusive"
+
+
+def reconcile_claim_set_status(
+    claims: list[dict[str, Any] | Any],
+    provenance_failures: int = 0,
+    period_alignment_failures: int = 0,
+) -> tuple[str, dict[str, int]]:
+    """Audit and reconcile a collection of claims fail-closed."""
+    total_claims = len(claims)
+    structural_statements = 0
+    supported = 0
+    partially_supported = 0
+    unsupported = 0
+    contradicted = 0
+
+    for c in claims:
+        is_verifiable = (
+            c.get("is_verifiable", True)
+            if isinstance(c, dict)
+            else getattr(c, "is_verifiable", True)
+        )
+        if not is_verifiable:
+            structural_statements += 1
+            continue
+
+        raw_outcome = (
+            c.get("reconciled_outcome")
+            or c.get("outcome")
+            if isinstance(c, dict)
+            else getattr(c, "outcome", "")
+        )
+        outcome_str = str(
+            raw_outcome.value if hasattr(raw_outcome, "value") else raw_outcome
+        ).lower()
+
+        if outcome_str == "supported":
+            supported += 1
+        elif outcome_str == "partially_supported":
+            partially_supported += 1
+        elif outcome_str == "contradicted":
+            contradicted += 1
+        else:
+            unsupported += 1
+
+    status = reconcile_company_verification_status(
+        total_claims=total_claims,
+        supported_claims=supported,
+        partially_supported_claims=partially_supported,
+        unsupported_claims=unsupported,
+        contradicted_claims=contradicted,
+        provenance_failures=provenance_failures,
+        period_alignment_failures=period_alignment_failures,
+        structural_statements=structural_statements,
+    )
+    metrics = {
+        "total_claims": total_claims,
+        "structural_statements": structural_statements,
+        "substantive_claims": total_claims - structural_statements,
+        "supported_claims": supported,
+        "partially_supported_claims": partially_supported,
+        "unsupported_claims": unsupported,
+        "contradicted_claims": contradicted,
+        "provenance_failures": provenance_failures,
+        "period_alignment_failures": period_alignment_failures,
+    }
+    return status, metrics

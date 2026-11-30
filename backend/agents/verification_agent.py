@@ -103,8 +103,8 @@ class VerificationAgent(BaseFinovaAgent):
                     fiscal_year=fy,
                     fiscal_period=ce.get("fiscal_period"),
                     inputs=ce.get("inputs") or [],
-                    input_observations=ce.get("inputs")
-                    or ce.get("input_observations")
+                    input_observations=ce.get("input_observations")
+                    or ce.get("inputs")
                     or [],
                     direction=ce.get("direction"),
                     trajectory=ce.get("trajectory"),
@@ -114,6 +114,8 @@ class VerificationAgent(BaseFinovaAgent):
                     formula_name=ce.get("formula_name"),
                     formula_expression=ce.get("formula_expression"),
                     supporting_receipt_ids=ce.get("supporting_receipt_ids") or [],
+                    cik=ce.get("cik"),
+                    provenance_trace=ce.get("provenance_trace") or [],
                 )
             )
         return converted
@@ -178,6 +180,15 @@ class VerificationAgent(BaseFinovaAgent):
             report_data["metadata"]["verification_status"] = status_val
         if not is_valid:
             report_data["status"] = "REJECTED"
+
+        # Keep rendered markdown synchronized with audited verification status
+        if "markdown_content" in report_data and isinstance(
+            report_data["markdown_content"], str
+        ):
+            report_data["markdown_content"] = report_data["markdown_content"].replace(
+                "**Verification Status:** `UNVERIFIED`",
+                f"**Verification Status:** `{status_val.upper()}`",
+            )
 
         result_dict = run_result.model_dump()
         result_dict["is_valid"] = is_valid

@@ -146,15 +146,21 @@ class PeriodVerifier:
 
                 if claimed_year and source_year and claimed_year != source_year:
                     # Multi-period trend check: if calculation spans multiple years and claimed_year is in range
+                    ce_periods = getattr(ce, "periods", None) or []
                     all_ce_years = [
                         int(m)
                         for m in re.findall(
-                            r"\b(20\d\d)\b",
-                            f"{ce.period_start or ''} {ce.period_end} {ce.calculation_id}",
+                            r"(?:19|20)\d{2}",
+                            f"{ce.period_start or ''} {ce.period_end} {ce.calculation_id} {' '.join(str(p) for p in ce_periods)}",
                         )
                     ]
                     if claimed_year in all_ce_years:
                         continue
+                    start_yr = self.parse_period_year(ce.period_start)
+                    if start_yr and source_year:
+                        min_yr, max_yr = min(start_yr, source_year), max(start_yr, source_year)
+                        if min_yr <= claimed_year <= max_yr:
+                            continue
 
                     return PeriodVerificationDetail(
                         is_consistent=False,

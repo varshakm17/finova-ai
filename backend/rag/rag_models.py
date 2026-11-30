@@ -142,6 +142,10 @@ class CalculationEvidence(BaseModel):
     formula_name: str | None = Field(default=None, description="Descriptive formula name")
     formula_expression: str | None = Field(default=None, description="Canonical mathematical formula expression")
     supporting_receipt_ids: list[str] = Field(default_factory=list, description="Underlying calculation receipt IDs")
+    cik: str | None = Field(default=None, description="Company CIK identifier")
+    provenance_trace: list[dict[str, Any]] = Field(
+        default_factory=list, description="Underlying calculation provenance records for trend receipts"
+    )
 
 
 class Citation(BaseModel):

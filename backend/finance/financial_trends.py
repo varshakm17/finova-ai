@@ -104,6 +104,9 @@ APPROVED_SEC_HOSTS = {
 def extract_accession_from_url(url: str | None) -> str | None:
     """Extract and normalize SEC accession number from an SEC URL.
 
+    Inspects the URL path (or target filing path in inline XBRL 'doc' query param)
+    to isolate the official filing directory or submission filename, ignoring
+    unrelated accessions that may appear in query parameters or supplementary filenames.
     Supports:
         - Hyphenated 20-character accession: 0001045810-24-000029
         - Unhyphenated 18-digit SEC directory accession: 000095017023035122 -> 0000950170-23-035122
@@ -111,13 +114,37 @@ def extract_accession_from_url(url: str | None) -> str | None:
     if not url:
         return None
     url_clean = str(url).strip()
-    # 1. Hyphenated pattern \d{10}-\d{2}-\d{6}
-    m_hyphen = re.search(r"(?<!\d)(\d{10}-\d{2}-\d{6})(?!\d)", url_clean)
+    try:
+        parsed = urlparse(url_clean)
+        target_path = parsed.path
+        if "doc=" in parsed.query:
+            from urllib.parse import parse_qs
+
+            qs = parse_qs(parsed.query)
+            if "doc" in qs and qs["doc"]:
+                target_path = qs["doc"][0]
+    except Exception:
+        target_path = url_clean
+
+    # 1. Primary SEC EDGAR archive directory path: /data/<cik>/<accession>/ or /data/<cik>/<accession>.txt
+    m_edgar = re.search(
+        r"/(?:edgar/data|data)/\d+/(\d{10}-\d{2}-\d{6}|\d{18})(?:/|\.txt|$)",
+        target_path,
+        re.IGNORECASE,
+    )
+    if m_edgar:
+        d = m_edgar.group(1)
+        if len(d) == 18:
+            return f"{d[:10]}-{d[10:12]}-{d[12:]}"
+        return d
+
+    # 2. Hyphenated pattern \d{10}-\d{2}-\d{6} in target path
+    m_hyphen = re.search(r"(?<!\d)(\d{10}-\d{2}-\d{6})(?!\d)", target_path)
     if m_hyphen:
         return m_hyphen.group(1)
 
-    # 2. Unhyphenated 18-digit SEC directory accession
-    m_digits = re.search(r"(?<!\d)(\d{18})(?!\d)", url_clean)
+    # 3. Unhyphenated 18-digit SEC directory accession in target path
+    m_digits = re.search(r"(?<!\d)(\d{18})(?!\d)", target_path)
     if m_digits:
         d = m_digits.group(1)
         return f"{d[:10]}-{d[10:12]}-{d[12:]}"
@@ -130,9 +157,21 @@ def extract_cik_from_url(url: str | None) -> str | None:
     if not url:
         return None
     url_clean = str(url).strip()
-    m = re.search(r"/(?:edgar/data|data)/(\d+)/", url_clean, re.IGNORECASE)
+    try:
+        parsed = urlparse(url_clean)
+        target = parsed.path
+        if "doc=" in parsed.query:
+            from urllib.parse import parse_qs
+
+            qs = parse_qs(parsed.query)
+            if "doc" in qs and qs["doc"]:
+                target = qs["doc"][0]
+    except Exception:
+        target = url_clean
+
+    m = re.search(r"/(?:edgar/data|data)/(\d+)/", target, re.IGNORECASE)
     if not m:
-        m = re.search(r"CIK0*(\d+)", url_clean, re.IGNORECASE)
+        m = re.search(r"CIK0*(\d+)", target, re.IGNORECASE)
     if m:
         cik_digits = m.group(1).lstrip("0")
         return cik_digits if cik_digits else "0"
