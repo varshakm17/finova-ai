@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import math
 import re
+from datetime import datetime
 from enum import Enum
 from typing import Any
+from urllib.parse import urlparse
 
 from backend.rag.rag_models import CalculationEvidence
 from backend.utils.logger import get_logger
@@ -89,6 +91,53 @@ def periods_align(p_declared: str | None, p_target: str | None) -> bool:
 
 SEC_ACCESSION_PATTERN = re.compile(r"^\d{10}-\d{2}-\d{6}$")
 
+APPROVED_SEC_HOSTS = {
+    "www.sec.gov",
+    "sec.gov",
+    "data.sec.gov",
+    "www.sec.gov:443",
+    "sec.gov:443",
+    "data.sec.gov:443",
+}
+
+
+def extract_accession_from_url(url: str | None) -> str | None:
+    """Extract and normalize SEC accession number from an SEC URL.
+
+    Supports:
+        - Hyphenated 20-character accession: 0001045810-24-000029
+        - Unhyphenated 18-digit SEC directory accession: 000095017023035122 -> 0000950170-23-035122
+    """
+    if not url:
+        return None
+    url_clean = str(url).strip()
+    # 1. Hyphenated pattern \d{10}-\d{2}-\d{6}
+    m_hyphen = re.search(r"(?<!\d)(\d{10}-\d{2}-\d{6})(?!\d)", url_clean)
+    if m_hyphen:
+        return m_hyphen.group(1)
+
+    # 2. Unhyphenated 18-digit SEC directory accession
+    m_digits = re.search(r"(?<!\d)(\d{18})(?!\d)", url_clean)
+    if m_digits:
+        d = m_digits.group(1)
+        return f"{d[:10]}-{d[10:12]}-{d[12:]}"
+
+    return None
+
+
+def extract_cik_from_url(url: str | None) -> str | None:
+    """Extract normalized CIK (digits stripped of leading zeros) from an SEC URL."""
+    if not url:
+        return None
+    url_clean = str(url).strip()
+    m = re.search(r"/(?:edgar/data|data)/(\d+)/", url_clean, re.IGNORECASE)
+    if not m:
+        m = re.search(r"CIK0*(\d+)", url_clean, re.IGNORECASE)
+    if m:
+        cik_digits = m.group(1).lstrip("0")
+        return cik_digits if cik_digits else "0"
+    return None
+
 
 def validate_calculation_provenance(
     calc: dict[str, Any] | CalculationEvidence | Any,
@@ -99,11 +148,12 @@ def validate_calculation_provenance(
         1. Calculation ID presence and non-emptiness.
         2. Metric name presence and validity.
         3. Fiscal year and fiscal period metadata consistency with actual calculation period.
-        4. Period start and period end presence and chronological order.
+        4. Period start and period end presence, valid calendar date, and chronological order.
         5. Calculated value and unit validity.
         6. Input observation periods and non-emptiness.
         7. Authoritative SEC accession numbers.
-        8. Official SEC source filing URLs.
+        8. Official SEC source filing URLs, hosts, and accession matching.
+        9. SEC URL CIK matching against calculation CIK when available.
 
     Returns:
         (is_valid, reason, details_dict)
@@ -116,12 +166,14 @@ def validate_calculation_provenance(
         metric_name = calc.get("metric_name")
         fy = calc.get("fiscal_year")
         fp = calc.get("fiscal_period") or "FY"
+        period_type = calc.get("period_type")
         p_start = calc.get("period_start")
         p_end = calc.get("period_end")
         val = calc.get("calculated_value")
         unit = calc.get("unit")
         status = calc.get("calculation_status") or calc.get("status", "calculated")
         raw_inputs = calc.get("input_observations") or calc.get("inputs") or []
+        company_cik = calc.get("cik") or calc.get("company_cik")
         if isinstance(raw_inputs, str):
             try:
                 raw_inputs = json.loads(raw_inputs)
@@ -132,6 +184,7 @@ def validate_calculation_provenance(
         metric_name = getattr(calc, "metric_name", None)
         fy = getattr(calc, "fiscal_year", None)
         fp = getattr(calc, "fiscal_period", "FY")
+        period_type = getattr(calc, "period_type", None)
         p_start = getattr(calc, "period_start", None)
         p_end = getattr(calc, "period_end", None)
         val = getattr(calc, "calculated_value", None)
@@ -142,12 +195,19 @@ def validate_calculation_provenance(
             or getattr(calc, "inputs", None)
             or []
         )
+        company_cik = getattr(calc, "cik", None) or getattr(calc, "company_cik", None)
+
+    if not company_cik and calc_id:
+        m_cid_cik = re.match(r"^(\d{6,10})_", str(calc_id))
+        if m_cid_cik:
+            company_cik = m_cid_cik.group(1)
 
     details: dict[str, Any] = {
         "calculation_id": calc_id,
         "metric_name": metric_name,
         "fiscal_year": fy,
         "fiscal_period": fp,
+        "period_type": period_type,
         "period_start": p_start,
         "period_end": p_end,
         "calculated_value": val,
@@ -167,20 +227,76 @@ def validate_calculation_provenance(
         details["missing_fields"].append("metric_name")
         return False, f"Missing metric_name in calculation {calc_id}", details
 
-    if not p_end or str(p_end).strip() == "":
+    if not p_end or str(p_end).strip() in ("", "None", "null"):
         details["missing_fields"].append("period_end")
         return False, f"Missing period_end in calculation {calc_id}", details
 
-    # Parse period_end date year
+    is_trend = (
+        "trend" in str(calc_id).lower()
+        or "trend" in str(metric_name).lower()
+        or (isinstance(calc, dict) and bool(calc.get("periods")))
+        or (hasattr(calc, "periods") and bool(getattr(calc, "periods", None)))
+    )
+
+    # Strict calendar date validation for period_end
     p_end_str = str(p_end).strip()
+    dt_end = None
     p_end_year = None
-    m_pe = re.match(r"^(\d{4})-\d{2}-\d{2}$", p_end_str)
+    m_pe = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", p_end_str)
     if m_pe:
-        p_end_year = int(m_pe.group(1))
+        try:
+            dt_end = datetime.strptime(p_end_str, "%Y-%m-%d").date()
+            p_end_year = dt_end.year
+        except ValueError as e:
+            details["inconsistencies"].append(f"Invalid calendar date for period_end '{p_end_str}': {e}")
+            return False, f"Invalid calendar date for period_end '{p_end_str}' in calculation {calc_id}", details
+    elif is_trend:
+        # For multi-period trend calculations, period_end may be a period label like 'FY2023'
+        norm_pe = normalize_period(p_end_str) or p_end_str
+        m_y = re.search(r"(?:19|20)\d{2}", norm_pe)
+        if m_y:
+            p_end_year = int(m_y.group(0))
+        else:
+            details["inconsistencies"].append(f"Cannot extract valid year from trend period_end '{p_end_str}'")
+            return False, f"Invalid trend period_end '{p_end_str}' in calculation {calc_id}", details
     else:
-        m_pe_y = re.search(r"(?:19|20)\d{2}", p_end_str)
-        if m_pe_y:
-            p_end_year = int(m_pe_y.group(0))
+        # Non-trend calculations require authoritative YYYY-MM-DD calendar dates
+        details["inconsistencies"].append(
+            f"Invalid date format for period_end '{p_end_str}' (expected YYYY-MM-DD calendar date)"
+        )
+        return False, f"Invalid period_end format '{p_end_str}' in calculation {calc_id}", details
+
+    # Strict calendar date and precedence validation for period_start (when supplied)
+    if p_start is not None and str(p_start).strip() not in ("", "None", "null"):
+        p_start_str = str(p_start).strip()
+        m_ps = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", p_start_str)
+        if m_ps:
+            try:
+                dt_start = datetime.strptime(p_start_str, "%Y-%m-%d").date()
+                if dt_end and dt_start >= dt_end:
+                    incon = f"period_start '{p_start_str}' does not precede period_end '{p_end_str}'"
+                    details["inconsistencies"].append(incon)
+                    return False, f"Chronological period order violation in {calc_id}: {incon}", details
+            except ValueError as e:
+                details["inconsistencies"].append(f"Invalid calendar date for period_start '{p_start_str}': {e}")
+                return False, f"Invalid calendar date for period_start '{p_start_str}' in calculation {calc_id}", details
+        elif is_trend:
+            norm_ps = normalize_period(p_start_str) or p_start_str
+            m_ys = re.search(r"(?:19|20)\d{2}", norm_ps)
+            if m_ys:
+                p_start_year = int(m_ys.group(0))
+                if p_end_year and p_start_year >= p_end_year:
+                    incon = f"period_start '{p_start_str}' does not precede period_end '{p_end_str}'"
+                    details["inconsistencies"].append(incon)
+                    return False, f"Chronological period order violation in {calc_id}: {incon}", details
+            else:
+                details["inconsistencies"].append(f"Cannot extract valid year from trend period_start '{p_start_str}'")
+                return False, f"Invalid trend period_start '{p_start_str}' in calculation {calc_id}", details
+        else:
+            details["inconsistencies"].append(
+                f"Invalid date format for period_start '{p_start_str}' (expected YYYY-MM-DD calendar date)"
+            )
+            return False, f"Invalid period_start format '{p_start_str}' in calculation {calc_id}", details
 
     if fy is None:
         details["missing_fields"].append("fiscal_year")
@@ -192,9 +308,36 @@ def validate_calculation_provenance(
         details["inconsistencies"].append(f"Invalid non-integer fiscal_year '{fy}'")
         return False, f"Invalid fiscal_year '{fy}' in calculation {calc_id}", details
 
-    # Reconcile period dates against fiscal_year
-    if p_end_year is not None:
-        if abs(fy_int - p_end_year) > 1:
+    # Determine period type (annual vs quarterly vs other)
+    fp_clean = str(fp).upper().strip() if fp else "FY"
+    pt_clean = str(period_type).lower().strip() if period_type else ""
+
+    is_quarterly = (
+        fp_clean in ("Q1", "Q2", "Q3", "Q4")
+        or "quarter" in pt_clean
+        or bool(re.search(r"[-_]q[1-4][-_]", str(calc_id), re.IGNORECASE))
+    )
+
+    is_annual = (
+        (fp_clean in ("FY", "ANNUAL", "YEAR") or pt_clean == "annual")
+        and not is_quarterly
+    )
+
+    # Validate period type consistency
+    if pt_clean == "annual" and fp_clean in ("Q1", "Q2", "Q3", "Q4"):
+        incon = f"Fiscal period '{fp_clean}' is inconsistent with annual period_type '{period_type}'"
+        details["inconsistencies"].append(incon)
+        return False, f"Period type consistency violation in {calc_id}: {incon}", details
+
+    if "quarter" in pt_clean and fp_clean in ("FY", "ANNUAL", "YEAR"):
+        incon = f"Fiscal period '{fp_clean}' is inconsistent with quarterly period_type '{period_type}'"
+        details["inconsistencies"].append(incon)
+        return False, f"Period type consistency violation in {calc_id}: {incon}", details
+
+    # Reconcile period dates and calculation ID encoding against fiscal_year
+    if is_annual:
+        # Zero tolerance for annual calculations: fiscal_year must match period_end year
+        if fy_int != p_end_year:
             incon = (
                 f"Calculation period_end '{p_end_str}' (year {p_end_year}) conflicts with "
                 f"stored fiscal_year {fy_int}"
@@ -202,14 +345,40 @@ def validate_calculation_provenance(
             details["inconsistencies"].append(incon)
             return False, f"Provenance conflict for {calc_id}: {incon}", details
 
-    # Reconcile calculation ID encoding against fiscal_year
-    m_calc_years = re.findall(r"(?:19|20)\d{2}", str(calc_id))
-    if m_calc_years:
-        calc_encoded_year = int(m_calc_years[-1])
-        if abs(calc_encoded_year - fy_int) > 1:
+        m_calc_years = re.findall(r"(?:19|20)\d{2}", str(calc_id))
+        if m_calc_years:
+            calc_encoded_year = int(m_calc_years[-1])
+            if calc_encoded_year != p_end_year:
+                incon = (
+                    f"Calculation ID '{calc_id}' encodes year {calc_encoded_year} which conflicts "
+                    f"with stored fiscal_year {fy_int}"
+                )
+                details["inconsistencies"].append(incon)
+                return False, f"Provenance conflict for {calc_id}: {incon}", details
+    elif is_quarterly:
+        if abs(fy_int - p_end_year) > 1:
             incon = (
-                f"Calculation ID '{calc_id}' encodes year {calc_encoded_year} which conflicts "
-                f"with stored fiscal_year {fy_int}"
+                f"Quarterly calculation period_end '{p_end_str}' (year {p_end_year}) conflicts with "
+                f"stored fiscal_year {fy_int}"
+            )
+            details["inconsistencies"].append(incon)
+            return False, f"Provenance conflict for {calc_id}: {incon}", details
+
+        m_calc_years = re.findall(r"(?:19|20)\d{2}", str(calc_id))
+        if m_calc_years:
+            calc_encoded_year = int(m_calc_years[-1])
+            if calc_encoded_year != p_end_year and calc_encoded_year != fy_int:
+                incon = (
+                    f"Quarterly calculation ID '{calc_id}' encodes year {calc_encoded_year} which conflicts "
+                    f"with period_end year {p_end_year} and fiscal_year {fy_int}"
+                )
+                details["inconsistencies"].append(incon)
+                return False, f"Provenance conflict for {calc_id}: {incon}", details
+    else:
+        if abs(fy_int - p_end_year) > 1:
+            incon = (
+                f"Calculation period_end '{p_end_str}' (year {p_end_year}) conflicts with "
+                f"stored fiscal_year {fy_int}"
             )
             details["inconsistencies"].append(incon)
             return False, f"Provenance conflict for {calc_id}: {incon}", details
@@ -238,6 +407,8 @@ def validate_calculation_provenance(
         return False, f"Missing input observations provenance for {calc_id}", details
 
     clean_src_obs = []
+    norm_cik = str(company_cik).strip().lstrip("0") if company_cik else None
+
     for idx, inp in enumerate(raw_inputs):
         if hasattr(inp, "model_dump"):
             inp = inp.model_dump()
@@ -268,13 +439,98 @@ def validate_calculation_provenance(
                 details,
             )
 
-        if not s_url or not str(s_url).strip().startswith(("https://", "http://")):
+        if not s_url or str(s_url).strip() in ("", "None", "null"):
             details["missing_fields"].append(f"input[{idx}].source_url")
             return (
                 False,
-                f"Missing or invalid SEC source URL for input {idx} in {calc_id}",
+                f"Missing SEC source URL for input {idx} in {calc_id}",
                 details,
             )
+
+        s_url_clean = str(s_url).strip()
+        parsed_url = urlparse(s_url_clean)
+        scheme = parsed_url.scheme.lower()
+        host = parsed_url.netloc.lower()
+
+        if scheme not in ("https", "http"):
+            details["inconsistencies"].append(
+                f"Invalid URL scheme '{scheme}' in source_url '{s_url_clean}'"
+            )
+            return (
+                False,
+                f"Invalid URL scheme '{scheme}' for input {idx} in {calc_id}",
+                details,
+            )
+
+        if host not in APPROVED_SEC_HOSTS:
+            details["inconsistencies"].append(
+                f"Unapproved non-SEC source URL host '{host}' in '{s_url_clean}'"
+            )
+            return (
+                False,
+                f"Invalid non-SEC source URL host '{host}' for input {idx} in {calc_id}",
+                details,
+            )
+
+        # Parse accession from URL and verify match against declared accession
+        url_accn = extract_accession_from_url(s_url_clean)
+        if not url_accn:
+            details["inconsistencies"].append(
+                f"No parseable SEC accession number found in source URL '{s_url_clean}'"
+            )
+            return (
+                False,
+                f"Missing SEC accession number in source URL '{s_url_clean}' for input {idx} in {calc_id}",
+                details,
+            )
+
+        if url_accn != accn_clean:
+            details["inconsistencies"].append(
+                f"URL accession '{url_accn}' does not match declared accession '{accn_clean}'"
+            )
+            return (
+                False,
+                f"Accession mismatch between source URL ({url_accn}) and declared accession ({accn_clean}) in {calc_id}",
+                details,
+            )
+
+        # Validate CIK match when URL has CIK and calculation CIK is known
+        url_cik = extract_cik_from_url(s_url_clean)
+        if url_cik and norm_cik:
+            if url_cik != norm_cik:
+                details["inconsistencies"].append(
+                    f"URL CIK '{url_cik}' conflicts with calculation CIK '{norm_cik}'"
+                )
+                return (
+                    False,
+                    f"CIK mismatch between SEC source URL ({url_cik}) and calculation ({norm_cik}) in {calc_id}",
+                    details,
+                )
+
+        # Validate input observation dates if present
+        if inp_pe and str(inp_pe).strip() not in ("", "None", "null"):
+            try:
+                inp_pe_str = str(inp_pe).strip()
+                dt_inp_pe = datetime.strptime(inp_pe_str, "%Y-%m-%d").date()
+            except ValueError as e:
+                details["inconsistencies"].append(
+                    f"Invalid calendar date for input[{idx}].period_end '{inp_pe}': {e}"
+                )
+                return False, f"Invalid calendar date for input {idx} period_end in {calc_id}: {inp_pe}", details
+
+            if inp_ps and str(inp_ps).strip() not in ("", "None", "null"):
+                try:
+                    inp_ps_str = str(inp_ps).strip()
+                    dt_inp_ps = datetime.strptime(inp_ps_str, "%Y-%m-%d").date()
+                    if dt_inp_ps >= dt_inp_pe:
+                        incon = f"input[{idx}].period_start '{inp_ps_str}' does not precede period_end '{inp_pe_str}'"
+                        details["inconsistencies"].append(incon)
+                        return False, f"Chronological period order violation for input {idx} in {calc_id}: {incon}", details
+                except ValueError as e:
+                    details["inconsistencies"].append(
+                        f"Invalid calendar date for input[{idx}].period_start '{inp_ps}': {e}"
+                    )
+                    return False, f"Invalid calendar date for input {idx} period_start in {calc_id}: {inp_ps}", details
 
         clean_src_obs.append(
             {
@@ -283,7 +539,7 @@ def validate_calculation_provenance(
                 "period_start": inp_ps,
                 "period_end": inp_pe,
                 "accession_number": accn_clean,
-                "source_url": str(s_url).strip(),
+                "source_url": s_url_clean,
                 "filing_type": inp.get("filing_type"),
             }
         )
@@ -1125,9 +1381,44 @@ def verify_trend_semantics(
         )
         return (
             False,
-            "incomplete",
+            "unsupported",
             f"Receipt failed provenance validation: {prov_err}",
         )
+
+    # Validate provenance trace or input observations if present
+    prov_trace = (
+        receipt.get("provenance_trace")
+        if isinstance(receipt, dict)
+        else getattr(receipt, "provenance_trace", None)
+    )
+    if prov_trace and isinstance(prov_trace, list):
+        for tr_calc in prov_trace:
+            p_ok, p_msg, _ = validate_calculation_provenance(tr_calc)
+            if not p_ok:
+                return (
+                    False,
+                    "unsupported",
+                    f"Receipt failed calculation provenance validation: {p_msg}",
+                )
+    else:
+        raw_input_obs = (
+            receipt.get("input_observations")
+            if isinstance(receipt, dict)
+            else getattr(receipt, "input_observations", None)
+        )
+        if raw_input_obs and isinstance(raw_input_obs, list) and len(raw_input_obs) > 0:
+            has_sec_obs = any(
+                isinstance(x, dict) and ("accession_number" in x or "source_url" in x)
+                for x in raw_input_obs
+            )
+            if has_sec_obs:
+                p_ok, p_msg, _ = validate_calculation_provenance(receipt)
+                if not p_ok:
+                    return (
+                        False,
+                        "unsupported",
+                        f"Receipt failed calculation provenance validation: {p_msg}",
+                    )
 
     if isinstance(receipt, dict):
         calc_id = receipt.get("calculation_id", "receipt")
