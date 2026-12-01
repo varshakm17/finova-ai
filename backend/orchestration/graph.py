@@ -7,6 +7,7 @@ using typed state, conditional routing edges, bounded loops, and strict verifica
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from typing import Any
@@ -705,11 +706,38 @@ class FinovaOrchestrationEngine:
         report_obj: FinancialResearchReport | None = None
         report_id = str(uuid.uuid4())
 
+        vr = (
+            final_state.get("verification_result")
+            or final_state.get("report_verification")
+            or {}
+        )
+        v_status = vr.get("overall_status") or vr.get(
+            "reconciled_verification_status", "UNKNOWN"
+        )
+
+        final_markdown = final_state.get("report_markdown")
+        if not final_markdown and generated_rep_dict:
+            final_markdown = generated_rep_dict.get("markdown_content")
+        if final_markdown and isinstance(final_markdown, str) and v_status != "UNKNOWN":
+            final_markdown = re.sub(
+                r"\*\*Verification Status:\*\*\s*`[^`]*`",
+                f"**Verification Status:** `{v_status.upper()}`",
+                final_markdown,
+            )
+            final_state["report_markdown"] = final_markdown
+
         if generated_rep_dict:
+            if v_status != "UNKNOWN":
+                generated_rep_dict["verification_status"] = v_status
+                if "metadata" in generated_rep_dict and isinstance(
+                    generated_rep_dict["metadata"], dict
+                ):
+                    generated_rep_dict["metadata"]["verification_status"] = v_status
+            if final_markdown and isinstance(final_markdown, str):
+                generated_rep_dict["markdown_content"] = final_markdown
             try:
                 report_obj = FinancialResearchReport.model_validate(generated_rep_dict)
                 report_id = report_obj.report_id
-                # Persist to database
                 self.db.save_research_report(generated_rep_dict)
             except Exception as exc:
                 logger.warning(
@@ -727,13 +755,6 @@ class FinovaOrchestrationEngine:
             self.tracer.to_event_model(ev)
             for ev in final_state.get("execution_trace", [])
         ]
-
-        vr = (
-            final_state.get("verification_result")
-            or final_state.get("report_verification")
-            or {}
-        )
-        v_status = vr.get("overall_status", "UNKNOWN")
 
         return ReportGenerationResponse(
             request_id=req_id,

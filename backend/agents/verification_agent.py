@@ -7,15 +7,26 @@ Verifies single answers as well as multi-section financial research reports.
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
 from backend.agents.base_agent import BaseFinovaAgent
 from backend.agents.state import FinovaAgentState
+from backend.finance.financial_trends import (
+    TrendReceiptAuditor,
+    validate_calculation_provenance,
+)
 from backend.rag.rag_models import CalculationEvidence, RetrievedEvidence
 from backend.utils.logger import get_logger
-from backend.verification.verification_models import OverallVerificationStatus
-from backend.verification.verification_service import VerificationService
+from backend.verification.verification_models import (
+    OverallVerificationStatus,
+    VerificationOutcome,
+)
+from backend.verification.verification_service import (
+    VerificationService,
+    reconcile_claim_set_status,
+)
 from config.settings import Settings, get_settings
 
 logger = get_logger("verification_agent")
@@ -54,8 +65,16 @@ class VerificationAgent(BaseFinovaAgent):
                     filing_type=str(
                         ev.get("filing_type") or ev.get("form_type") or "10-K"
                     ),
-                    filing_date=str(ev.get("filing_date") or ""),
-                    report_date=ev.get("report_date"),
+                    filing_date=str(
+                        ev.get("filing_date")
+                        or ev.get("filing_submission_date")
+                        or ev.get("report_date")
+                        or ""
+                    ),
+                    report_date=ev.get("report_date")
+                    or ev.get("reporting_period")
+                    or ev.get("period")
+                    or ev.get("period_end"),
                     accession_number=str(
                         ev.get("accession_number") or ""
                     ),
@@ -164,8 +183,88 @@ class VerificationAgent(BaseFinovaAgent):
             persist=True,
         )
 
-        status_val = run_result.overall_status.value
-        is_valid = status_val != OverallVerificationStatus.REJECTED.value
+        # Audit calculation receipts and trend receipts for strict provenance and period alignment
+        auditor = TrendReceiptAuditor(tolerance_pct=1.0)
+        provenance_failures = 0
+        period_alignment_failures = 0
+        provenance_reasons: list[str] = []
+
+        for rec in receipts:
+            r_dict = (
+                rec
+                if isinstance(rec, dict)
+                else (rec.model_dump() if hasattr(rec, "model_dump") else {})
+            )
+            cid = str(r_dict.get("citation_id") or r_dict.get("evidence_id") or "")
+            calc_id = str(r_dict.get("calculation_id") or "")
+
+            is_trend = (
+                "trend" in calc_id.lower()
+                or "trend" in str(r_dict.get("metric_name", "")).lower()
+                or bool(r_dict.get("trajectory"))
+                or len(r_dict.get("periods") or []) > 1
+                or len(r_dict.get("observations") or []) > 1
+            )
+
+            if is_trend:
+                audited = auditor.audit_receipt(r_dict, cid)
+                if audited.get("status") == "failed_provenance" or not audited.get(
+                    "provenance_valid", True
+                ):
+                    provenance_failures += 1
+                    provenance_reasons.append(
+                        f"Trend receipt {calc_id} failed provenance: {audited.get('verification_reason')}"
+                    )
+                if audited.get("status") == "failed_period_alignment" or not audited.get(
+                    "alignment_valid", True
+                ):
+                    period_alignment_failures += 1
+
+                for tr_calc in (
+                    audited.get("provenance_trace")
+                    or r_dict.get("provenance_trace")
+                    or []
+                ):
+                    p_ok, p_msg, _ = validate_calculation_provenance(tr_calc)
+                    if not p_ok:
+                        provenance_failures += 1
+                        provenance_reasons.append(
+                            f"Supporting calculation {tr_calc.get('calculation_id')} failed provenance: {p_msg}"
+                        )
+            else:
+                has_prov_metadata = bool(
+                    r_dict.get("fiscal_year") is not None
+                    or r_dict.get("input_observations")
+                    or r_dict.get("inputs")
+                    or r_dict.get("accession_number")
+                    or r_dict.get("source_url")
+                )
+                if has_prov_metadata:
+                    p_ok, p_msg, _ = validate_calculation_provenance(r_dict)
+                    if not p_ok:
+                        provenance_failures += 1
+                        provenance_reasons.append(
+                            f"Calculation {calc_id} failed provenance: {p_msg}"
+                        )
+
+        for cr in run_result.claim_results:
+            if cr.period_check and not cr.period_check.is_consistent:
+                period_alignment_failures += 1
+            if cr.outcome == VerificationOutcome.UNSUPPORTED and (
+                "provenance" in cr.verification_reason.lower()
+                or any("provenance" in w.lower() for w in cr.warnings)
+            ):
+                provenance_failures += 1
+
+        # Authoritative production reconciliation of report verification status
+        reconciled_status, status_metrics = reconcile_claim_set_status(
+            claims=run_result.claim_results,
+            provenance_failures=provenance_failures,
+            period_alignment_failures=period_alignment_failures,
+        )
+
+        status_val = reconciled_status
+        is_valid = status_val not in ("rejected", "contradicted", "unverified")
 
         # Update sections verification status
         if "sections" in report_data and isinstance(report_data["sections"], list):
@@ -176,8 +275,12 @@ class VerificationAgent(BaseFinovaAgent):
                     sec.verification_status = status_val
 
         report_data["verification_status"] = status_val
+        report_data["reconciled_verification_status"] = status_val
         if "metadata" in report_data and isinstance(report_data["metadata"], dict):
             report_data["metadata"]["verification_status"] = status_val
+            report_data["metadata"]["reconciled_verification_status"] = status_val
+            report_data["metadata"]["provenance_failures"] = provenance_failures
+            report_data["metadata"]["period_alignment_failures"] = period_alignment_failures
         if not is_valid:
             report_data["status"] = "REJECTED"
 
@@ -185,13 +288,21 @@ class VerificationAgent(BaseFinovaAgent):
         if "markdown_content" in report_data and isinstance(
             report_data["markdown_content"], str
         ):
-            report_data["markdown_content"] = report_data["markdown_content"].replace(
-                "**Verification Status:** `UNVERIFIED`",
+            report_data["markdown_content"] = re.sub(
+                r"\*\*Verification Status:\*\*\s*`[^`]*`",
                 f"**Verification Status:** `{status_val.upper()}`",
+                report_data["markdown_content"],
             )
 
         result_dict = run_result.model_dump()
+        result_dict["overall_status"] = status_val
+        result_dict["reconciled_verification_status"] = status_val
         result_dict["is_valid"] = is_valid
+        result_dict["provenance_failures"] = provenance_failures
+        result_dict["period_alignment_failures"] = period_alignment_failures
+        result_dict["reconciled_metrics"] = status_metrics
+        if provenance_reasons:
+            result_dict.setdefault("warnings", []).extend(provenance_reasons)
         return result_dict
 
     def execute(self, state: FinovaAgentState) -> dict[str, Any]:
@@ -216,11 +327,24 @@ class VerificationAgent(BaseFinovaAgent):
                 question=question,
             )
             is_valid = verification_audit.get("is_valid", True)
+            v_status = verification_audit.get("overall_status", "UNKNOWN")
+
+            # Synchronize report_markdown and final_answer with reconciled status
+            rep_md = generated_report.get("markdown_content") or report_markdown
+            if rep_md and isinstance(rep_md, str):
+                rep_md = re.sub(
+                    r"\*\*Verification Status:\*\*\s*`[^`]*`",
+                    f"**Verification Status:** `{v_status.upper()}`",
+                    rep_md,
+                )
+                generated_report["markdown_content"] = rep_md
+
             return {
                 "report_verification": verification_audit,
                 "verification_result": verification_audit,
                 "generated_report": generated_report,
-                "final_answer": report_markdown if is_valid else None,
+                "report_markdown": rep_md,
+                "final_answer": rep_md if is_valid else None,
                 "current_step": "verification_agent",
                 "warnings": verification_audit.get("warnings", []),
             }

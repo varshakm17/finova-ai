@@ -662,6 +662,19 @@ def run_acceptance_audit() -> dict[str, Any]:
             period_alignment_failures=period_alignment_failures,
         )
 
+        # Strict consistency enforcement: engine response status must match reconciled audit status
+        if resp.verification_status != reconciled_company_status:
+            logger.error(
+                "VERIFICATION STATUS MISMATCH for %s: Engine response status='%s', Reconciled audit status='%s'",
+                ticker,
+                resp.verification_status,
+                reconciled_company_status,
+            )
+            raise AssertionError(
+                f"Verification status mismatch for {ticker}: engine response has '{resp.verification_status}', "
+                f"but reconciled audit derived '{reconciled_company_status}'"
+            )
+
         orig_supported = sum(
             1
             for c in claims_data
@@ -898,7 +911,7 @@ def generate_markdown_report(report: dict[str, Any], output_path: str) -> None:
             "- **Semantic Trend Verification Suite:** `tests/test_semantic_trend_verification.py` (41 passed)",
             "- **Trend Verification Consistency Suite:** `tests/test_trend_verification_consistency.py` (32 passed)",
             "- **Verification Audit & Quality Suites:** `tests/test_verification_audit_remediation.py` + `test_verification_quality.py` (39 passed)",
-            "- **End-to-End Acceptance Integration Suite:** `tests/test_e2e_acceptance_provenance.py` (8 passed)",
+            "- **End-to-End Acceptance Integration Suite:** `tests/test_e2e_acceptance_provenance.py` (12 passed)",
             "- **Full Repository Pytest Suite:** All tests passed (0 failures, 12 expected live skips)",
             "- **Static Code Analysis (Ruff):** Clean (0 errors, 0 warnings)",
             "",

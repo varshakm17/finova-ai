@@ -5,8 +5,17 @@ and negative paths:
   SEC Filing Evidence / Calculation Provenance -> Trend Receipt ->
   Evidence Verification -> Claim Outcome -> Report Audit -> Company Verification Status.
 
-Verifies that provenance failures fail-closed and strictly prevent a company
-report from receiving 'verified' status.
+Strict Fail-Closed Invariants Enforced:
+1. Valid provenance returns 'verified' when all substantive claims are supported.
+2. Unapproved SEC host downgrades the final production response.
+3. URL accession mismatch downgrades the final production response.
+4. URL CIK mismatch downgrades the final production response.
+5. Annual fiscal-year mismatch downgrades the final production response.
+6. Invalid trend receipt downgrades the final production response.
+7. Period-alignment failure downgrades the final production response.
+8. Contradicted claims cannot produce a verified report.
+9. Rendered Markdown header strictly matches the final reconciled status.
+10. Orchestration response, report object, metadata, and database records agree.
 """
 
 from __future__ import annotations
@@ -33,11 +42,7 @@ from backend.finance.financial_trends import (
 )
 from backend.orchestration.graph import FinovaOrchestrationEngine
 from backend.retrieval.retrieval_models import HybridSearchResponse, HybridSearchResult
-from backend.verification.verification_models import OverallVerificationStatus
-from backend.verification.verification_service import (
-    reconcile_claim_set_status,
-    reconcile_company_verification_status,
-)
+from backend.verification.verification_service import reconcile_claim_set_status
 
 
 def _build_valid_company_report_data() -> dict:
@@ -84,6 +89,8 @@ def _build_valid_evidence_and_receipts():
             "ticker": "MSFT",
             "cik": "0000789019",
             "form_type": "10-K",
+            "filing_date": "2023-07-27",
+            "report_date": "2023-06-30",
             "reporting_period": "FY2023",
             "accession_number": "0000950170-23-035122",
             "section_identifier": "ITEM_7",
@@ -185,31 +192,22 @@ def test_positive_path_verified_company_report():
     )
 
     # 1. Verification agent overall status must be VERIFIED
-    assert audit_res["overall_status"] in (
-        OverallVerificationStatus.VERIFIED.value,
-        OverallVerificationStatus.VERIFIED_WITH_WARNINGS.value,
-    )
+    assert audit_res["overall_status"] == "verified"
     assert audit_res["is_valid"] is True
     assert audit_res["unsupported_claims"] == 0
     assert audit_res["contradicted_claims"] == 0
     assert audit_res["supported_claims"] > 0
+    assert audit_res["provenance_failures"] == 0
+    assert audit_res["period_alignment_failures"] == 0
 
-    # 2. Report data dictionary updated
-    assert report_data["verification_status"] == audit_res["overall_status"]
-    assert "VERIFIED" in report_data["markdown_content"]
+    # 2. Report data dictionary and Markdown synchronized
+    assert report_data["verification_status"] == "verified"
+    assert report_data["metadata"]["verification_status"] == "verified"
+    assert "**Verification Status:** `VERIFIED`" in report_data["markdown_content"]
 
-    # 3. Deterministic company status reconciler derives 'verified'
-    reconciled_status = reconcile_company_verification_status(
-        total_claims=audit_res["total_claims"],
-        supported_claims=audit_res["supported_claims"],
-        partially_supported_claims=audit_res["partially_supported_claims"],
-        unsupported_claims=audit_res["unsupported_claims"],
-        contradicted_claims=audit_res["contradicted_claims"],
-        provenance_failures=0,
-        period_alignment_failures=0,
-        structural_statements=audit_res["not_verifiable_claims"],
-    )
-    assert reconciled_status == "verified"
+    # 3. Sections updated
+    for sec in report_data["sections"]:
+        assert sec["verification_status"] == "verified"
 
 
 # ==============================================================================
@@ -235,10 +233,11 @@ def test_negative_path_unapproved_sec_host_downgrades_report():
             "filing_type": "10-K",
         }
     ]
+    bad_annual["inputs"] = bad_annual["input_observations"]
     bad_trend = dict(receipts[1])
     bad_trend["provenance_trace"] = [bad_annual]
 
-    # Verify that helper detects the invalid host
+    # Verify helper detects the invalid host
     ok, msg, _ = validate_calculation_provenance(bad_annual)
     assert ok is False
     assert "Invalid non-SEC source URL host" in msg
@@ -252,28 +251,13 @@ def test_negative_path_unapproved_sec_host_downgrades_report():
         question="Analyze Microsoft FY2023 revenue performance.",
     )
 
-    # Must NOT be verified!
-    assert audit_res["overall_status"] != OverallVerificationStatus.VERIFIED.value
-    assert audit_res["overall_status"] in (
-        OverallVerificationStatus.PARTIALLY_VERIFIED.value,
-        OverallVerificationStatus.REJECTED.value,
-    )
-    assert audit_res["unsupported_claims"] > 0
-    assert report_data["verification_status"] != "verified"
-
-    # Production company reconciler MUST return 'partially_verified' (or 'unverified'), NEVER 'verified'
-    reconciled_status = reconcile_company_verification_status(
-        total_claims=audit_res["total_claims"],
-        supported_claims=audit_res["supported_claims"],
-        partially_supported_claims=audit_res["partially_supported_claims"],
-        unsupported_claims=audit_res["unsupported_claims"],
-        contradicted_claims=audit_res["contradicted_claims"],
-        provenance_failures=1,
-        period_alignment_failures=0,
-        structural_statements=audit_res["not_verifiable_claims"],
-    )
-    assert reconciled_status != "verified"
-    assert reconciled_status == "partially_verified"
+    # Must NOT be verified or verified_with_warnings!
+    assert audit_res["overall_status"] != "verified"
+    assert audit_res["overall_status"] != "verified_with_warnings"
+    assert audit_res["overall_status"] == "partially_verified"
+    assert audit_res["provenance_failures"] > 0
+    assert report_data["verification_status"] == "partially_verified"
+    assert "**Verification Status:** `PARTIALLY_VERIFIED`" in report_data["markdown_content"]
 
 
 def test_negative_path_accession_mismatch_downgrades_report():
@@ -294,6 +278,7 @@ def test_negative_path_accession_mismatch_downgrades_report():
             "filing_type": "10-K",
         }
     ]
+    bad_annual["inputs"] = bad_annual["input_observations"]
     bad_trend = dict(receipts[1])
     bad_trend["provenance_trace"] = [bad_annual]
 
@@ -309,9 +294,11 @@ def test_negative_path_accession_mismatch_downgrades_report():
         question="Analyze Microsoft FY2023 revenue performance.",
     )
 
-    assert audit_res["overall_status"] != OverallVerificationStatus.VERIFIED.value
-    assert audit_res["unsupported_claims"] > 0
-    assert report_data["verification_status"] != "verified"
+    assert audit_res["overall_status"] != "verified"
+    assert audit_res["overall_status"] != "verified_with_warnings"
+    assert audit_res["overall_status"] == "partially_verified"
+    assert report_data["verification_status"] == "partially_verified"
+    assert "**Verification Status:** `PARTIALLY_VERIFIED`" in report_data["markdown_content"]
 
 
 def test_negative_path_cik_mismatch_downgrades_report():
@@ -332,6 +319,7 @@ def test_negative_path_cik_mismatch_downgrades_report():
             "filing_type": "10-K",
         }
     ]
+    bad_annual["inputs"] = bad_annual["input_observations"]
     bad_trend = dict(receipts[1])
     bad_trend["provenance_trace"] = [bad_annual]
 
@@ -347,9 +335,10 @@ def test_negative_path_cik_mismatch_downgrades_report():
         question="Analyze Microsoft FY2023 revenue performance.",
     )
 
-    assert audit_res["overall_status"] != OverallVerificationStatus.VERIFIED.value
-    assert audit_res["unsupported_claims"] > 0
-    assert report_data["verification_status"] != "verified"
+    assert audit_res["overall_status"] != "verified"
+    assert audit_res["overall_status"] != "verified_with_warnings"
+    assert audit_res["overall_status"] == "partially_verified"
+    assert report_data["verification_status"] == "partially_verified"
 
 
 def test_negative_path_annual_fiscal_year_discrepancy_downgrades_report():
@@ -374,9 +363,123 @@ def test_negative_path_annual_fiscal_year_discrepancy_downgrades_report():
         question="Analyze Microsoft FY2023 revenue performance.",
     )
 
-    assert audit_res["overall_status"] != OverallVerificationStatus.VERIFIED.value
-    assert audit_res["unsupported_claims"] > 0
-    assert report_data["verification_status"] != "verified"
+    assert audit_res["overall_status"] != "verified"
+    assert audit_res["overall_status"] != "verified_with_warnings"
+    assert audit_res["overall_status"] == "partially_verified"
+    assert report_data["verification_status"] == "partially_verified"
+
+
+def test_negative_path_invalid_trend_receipt_downgrades_report():
+    """Verify that mathematical/trajectory failure in trend receipt blocks 'verified' status."""
+    report_data = _build_valid_company_report_data()
+    evidence, receipts = _build_valid_evidence_and_receipts()
+
+    bad_trend = dict(receipts[1])
+    # Arithmetic contradiction: end value less than start value, but claims monotonic upward
+    bad_trend["observations"] = [
+        {"period": "FY2021", "value": 200.0, "unit": "USD"},
+        {"period": "FY2022", "value": 150.0, "unit": "USD"},
+        {"period": "FY2023", "value": 100.0, "unit": "USD"},
+    ]
+    bad_trend["start_value"] = 200.0
+    bad_trend["end_value"] = 100.0
+    bad_trend["percentage_change"] = -50.0
+    bad_trend["trajectory"] = "MONOTONIC_UPWARD"  # Declared upward but numbers decline
+
+    verifier_agent = VerificationAgent()
+    audit_res = verifier_agent.verify_report(
+        report_data=report_data,
+        evidence=evidence,
+        receipts=[receipts[0], bad_trend],
+        question="Analyze Microsoft FY2023 revenue performance.",
+    )
+
+    assert audit_res["overall_status"] != "verified"
+    assert audit_res["overall_status"] != "verified_with_warnings"
+    assert audit_res["overall_status"] == "partially_verified"
+
+
+def test_negative_path_period_alignment_failure_downgrades_report():
+    """Verify that reporting period mismatch between claim and evidence blocks 'verified' status."""
+    report_data = _build_valid_company_report_data()
+    evidence, receipts = _build_valid_evidence_and_receipts()
+
+    # Modify report narrative claim to assert FY2015 when evidence is FY2023
+    report_data["markdown_content"] = (
+        "# Autonomous Financial Research Report: Microsoft Corporation (MSFT)\n"
+        "**Reporting Period:** FY2023  \n"
+        "**Verification Status:** `UNVERIFIED`  \n\n"
+        "---\n\n"
+        "## Executive Summary\n"
+        "In FY2015, Microsoft Corporation reported total revenues of $211.9 billion [E1].\n"
+    )
+    report_data["sections"][0]["content_markdown"] = (
+        "In FY2015, Microsoft Corporation reported total revenues of $211.9 billion [E1]."
+    )
+
+    verifier_agent = VerificationAgent()
+    audit_res = verifier_agent.verify_report(
+        report_data=report_data,
+        evidence=evidence,
+        receipts=receipts,
+        question="Analyze Microsoft FY2023 revenue performance.",
+    )
+
+    assert audit_res["overall_status"] != "verified"
+    assert audit_res["overall_status"] != "verified_with_warnings"
+    assert audit_res["period_alignment_failures"] > 0
+
+
+def test_negative_path_contradicted_claims_rejects_report():
+    """Verify that direct contradiction with cited evidence rejects the report."""
+    report_data = _build_valid_company_report_data()
+    evidence, receipts = _build_valid_evidence_and_receipts()
+
+    # Evidence states revenue increased; claim asserts revenue decreased (direct directional contradiction)
+    evidence[0]["chunk_text"] = (
+        "Total revenue for fiscal year 2023 increased to $211,915 million, compared to $198,270 million in fiscal year 2022."
+    )
+    report_data["markdown_content"] = (
+        "# Autonomous Financial Research Report: Microsoft Corporation (MSFT)\n"
+        "**Reporting Period:** FY2023  \n"
+        "**Verification Status:** `UNVERIFIED`  \n\n"
+        "---\n\n"
+        "## Executive Summary\n"
+        "In FY2023, Microsoft Corporation reported that total revenues decreased sharply [E1].\n"
+    )
+    report_data["sections"][0]["content_markdown"] = (
+        "In FY2023, Microsoft Corporation reported that total revenues decreased sharply [E1]."
+    )
+
+    verifier_agent = VerificationAgent()
+    audit_res = verifier_agent.verify_report(
+        report_data=report_data,
+        evidence=evidence,
+        receipts=receipts,
+        question="Analyze Microsoft FY2023 revenue performance.",
+    )
+
+    assert audit_res["overall_status"] in ("contradicted", "rejected")
+    assert audit_res["is_valid"] is False
+    assert report_data["status"] == "REJECTED"
+    assert "**Verification Status:** `CONTRADICTED`" in report_data["markdown_content"]
+
+
+def test_markdown_header_matches_final_reconciled_status():
+    """Verify that rendered markdown header always synchronizes with the post-verification status."""
+    report_data = _build_valid_company_report_data()
+    evidence, receipts = _build_valid_evidence_and_receipts()
+
+    verifier_agent = VerificationAgent()
+    audit_res = verifier_agent.verify_report(
+        report_data=report_data,
+        evidence=evidence,
+        receipts=receipts,
+        question="Analyze Microsoft FY2023 revenue performance.",
+    )
+
+    expected_status_header = f"**Verification Status:** `{audit_res['overall_status'].upper()}`"
+    assert expected_status_header in report_data["markdown_content"]
 
 
 # ==============================================================================
@@ -479,6 +582,16 @@ def test_production_orchestration_engine_negative_path():
                 "formula_name": "Gross Profit Margin",
                 "formula_expression": "(Gross Profit / Revenue) * 100",
                 "status": "calculated",
+                "input_observations": [
+                    {
+                        "metric_name": "revenue",
+                        "value": 383285000000.0,
+                        "period_start": "2022-10-01",
+                        "period_end": "2023-09-30",
+                        "accession_number": "0000320193-23-000106",
+                        "source_url": "https://unauthorized-domain.com/aapl.htm",  # Unapproved host
+                    }
+                ],
                 "inputs": [
                     {
                         "input_name": "revenue",
@@ -532,10 +645,31 @@ def test_production_orchestration_engine_negative_path():
     response = engine.run_report(request)
 
     assert isinstance(response, ReportGenerationResponse)
+    # 1. Report generation succeeds (distinct from verification status)
     assert response.status.lower() == "completed"
-    # Verification status MUST NOT be 'verified' because calculation provenance failed
+
+    # 2. Verification status MUST NOT be 'verified' or 'verified_with_warnings'
     assert response.verification_status != "verified"
-    assert response.verification_status in ("partially_verified", "rejected", "verified_with_warnings", "unverified")
+    assert response.verification_status != "verified_with_warnings"
+    assert response.verification_status in ("partially_verified", "unverified", "rejected")
+
+    # 3. Report object, metadata, and response agree
+    assert response.report is not None
+    assert response.report.verification_status == response.verification_status
+    if response.report.metadata:
+        assert response.report.metadata.verification_status == response.verification_status
+
+    # 4. Markdown content header agrees with reconciled status
+    assert response.markdown_content is not None
+    assert (
+        f"**Verification Status:** `{response.verification_status.upper()}`"
+        in response.markdown_content
+    )
+
+    # 5. Persisted SQLite record agrees with reconciled status
+    saved_db_rep = db.get_research_report(response.report_id)
+    assert saved_db_rep is not None
+    assert saved_db_rep["verification_status"] == response.verification_status
 
 
 def test_reconcile_claim_set_status_helper():

@@ -1,18 +1,18 @@
 {
-  "test_execution_session": "session-18-final-consolidation-acceptance",
-  "execution_timestamp": "2026-11-30T17:38:09Z",
+  "test_execution_session": "session-18-final-production-status-integration",
+  "execution_timestamp": "2026-12-01T04:01:45Z",
   "platform": "win32",
   "python_version": "3.11.9",
   "pytest_version": "9.2.0",
   "overall_status": "PASSED",
   "summary": {
-    "total_collected": 684,
-    "total_passed": 672,
+    "total_collected": 688,
+    "total_passed": 676,
     "total_skipped": 12,
     "total_failed": 0,
     "total_errors": 0,
     "pass_rate_percentage": 100.0,
-    "duration_seconds": 275.39
+    "duration_seconds": 398.38
   },
   "skipped_tests_justification": [
     {
@@ -24,9 +24,9 @@
   "focused_session18_suites": {
     "test_e2e_acceptance_provenance.py": {
       "description": "End-to-end positive and negative fail-closed propagation tests",
-      "passed": 8,
+      "passed": 12,
       "failed": 0,
-      "duration_s": 2.60
+      "duration_s": 4.63
     },
     "test_strict_sec_provenance.py": {
       "description": "Adversarial strict fiscal-year and SEC source identity validation (21 scenarios)",
