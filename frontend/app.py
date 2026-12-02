@@ -5,6 +5,7 @@ health diagnostics, SEC filing discovery, XBRL financial metrics,
 and statutory filing HTML ingestion with section-aware chunk inspection.
 """
 
+import html
 import sys
 from pathlib import Path
 
@@ -145,10 +146,12 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 from frontend.backend_client import (
     check_backend_health,
     classify_verification_status,
+    fetch_backend_readiness,
     fetch_report,
     list_reports,
     resolve_backend_endpoints,
     submit_report_request,
+    summarize_dashboard_runtime_status,
 )
 
 
@@ -160,6 +163,14 @@ def main() -> None:
     endpoints = resolve_backend_endpoints(settings=settings)
     backend_url = endpoints.base_url
     is_online, health_data, health_error = check_backend_health(endpoints)
+    _, readiness_data, readiness_error = fetch_backend_readiness(endpoints)
+    runtime_status = summarize_dashboard_runtime_status(
+        is_online=is_online,
+        health_data=health_data,
+        readiness_data=readiness_data,
+        health_error=health_error,
+        readiness_error=readiness_error,
+    )
 
     # Sidebar
     with st.sidebar:
@@ -169,23 +180,26 @@ def main() -> None:
 
         # System Status Indicator
         st.markdown("**System Status**")
-        if is_online and health_data:
-            overall_h = str(health_data.get("overall_status", "Healthy"))
-            badge_cls = "badge-active" if overall_h == "Healthy" else "badge-planned"
-            st.markdown(
-                f'<span class="{badge_cls}">● Backend: {overall_h} (v{health_data.get("version", "0.1.0")})</span>',
-                unsafe_allow_html=True,
-            )
+        badge_cls = runtime_status["badge_class"]
+        sidebar_lbl = html.escape(runtime_status["sidebar_label"])
+        marker = "●" if runtime_status["process_alive"] else "○"
+        version_suffix = (
+            f" (v{html.escape(runtime_status['version'])})"
+            if runtime_status["process_alive"] and runtime_status["version"] != "unknown"
+            else ""
+        )
+        st.markdown(
+            f'<span class="{badge_cls}">{marker} {sidebar_lbl}{version_suffix}</span>',
+            unsafe_allow_html=True,
+        )
+        if runtime_status["process_alive"]:
             st.caption(f"Connected: `{endpoints.api_v1_url}`")
             st.caption(f"Source: `{endpoints.configured_from}`")
+            if runtime_status["state"] in ("not_ready", "ready_degraded", "readiness_unknown"):
+                st.caption(runtime_status["summary"][:120])
         else:
-            st.markdown(
-                '<span class="badge-offline">○ Backend: Offline</span>',
-                unsafe_allow_html=True,
-            )
             st.caption(f"Target: `{endpoints.health_url}`")
-            if health_error:
-                st.caption(f"Status: {health_error[:100]}")
+            st.caption(f"Status: {runtime_status['summary'][:100]}")
             st.caption(f"Run `uvicorn backend.main:app` on port {settings.PORT}")
 
         st.markdown("---")
@@ -232,13 +246,33 @@ def main() -> None:
     if nav_selection == "Overview":
         col1, col2, col3 = st.columns(3)
         with col1:
+            if runtime_status["process_alive"]:
+                runtime_title = html.escape(
+                    f"v{runtime_status['version']} ({runtime_status['environment'].upper()})"
+                )
+                uptime_val = runtime_status.get("uptime_seconds")
+                uptime_str = (
+                    f"Uptime: {uptime_val:.1f}s · "
+                    if isinstance(uptime_val, (int, float))
+                    else ""
+                )
+                runtime_desc = html.escape(
+                    f"Backend process alive · {uptime_str}Endpoint: {endpoints.base_url}"
+                )
+            else:
+                runtime_title = html.escape(
+                    f"UI Only ({settings.APP_ENV.upper()})"
+                )
+                runtime_desc = html.escape(
+                    f"Backend API unreachable at {endpoints.base_url}; start FastAPI to enable live diagnostics and research execution."
+                )
             st.markdown(
-                """
+                f"""
                 <div class="card">
-                    <div class="metric-label">Foundation Status</div>
-                    <div class="metric-value">Session 14</div>
+                    <div class="metric-label">Runtime Environment</div>
+                    <div class="metric-value">{runtime_title}</div>
                     <p style="color: #94A3B8; font-size: 0.9rem; margin-top: 0.5rem;">
-                        Final System Validation, Deployment & Portfolio Launch
+                        {runtime_desc}
                     </p>
                 </div>
                 """,
@@ -258,13 +292,19 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
         with col3:
+            readiness_headline = html.escape(runtime_status["headline"])
+            readiness_summary = html.escape(runtime_status["summary"])
+            readiness_note = html.escape(runtime_status["operational_note"])
             st.markdown(
-                """
+                f"""
                 <div class="card">
-                    <div class="metric-label">Deployment Topology</div>
-                    <div class="metric-value">Production-Ready</div>
+                    <div class="metric-label">Operational Readiness</div>
+                    <div class="metric-value">{readiness_headline}</div>
                     <p style="color: #94A3B8; font-size: 0.9rem; margin-top: 0.5rem;">
-                        Docker Compose, multi-container architecture, health diagnostics.
+                        {readiness_summary}
+                    </p>
+                    <p style="color: #64748B; font-size: 0.78rem; margin-top: 0.35rem;">
+                        {readiness_note}
                     </p>
                 </div>
                 """,
@@ -1907,7 +1947,7 @@ def main() -> None:
                     st.markdown(
                         f"""
                         <div class="card">
-                            <strong style="color: #00B4D8;">🧠 Dense Vector Index (Session 05)</strong>
+                            <strong style="color: #00B4D8;">🧠 Dense Vector Index</strong>
                             <div style="margin-top: 0.4rem; color: #F8FAFC; font-size: 0.95rem;">
                                 <strong>Vectors:</strong> {stats.get("index_size", 0):,} |
                                 <strong>Backend:</strong> {str(stats.get("active_backend", "")).upper()} |
@@ -1933,7 +1973,7 @@ def main() -> None:
                     st.markdown(
                         f"""
                         <div class="card">
-                            <strong style="color: #06D6A0;">📚 BM25 Sparse Index (Session 06)</strong>
+                            <strong style="color: #06D6A0;">📚 BM25 Sparse Index</strong>
                             <div style="margin-top: 0.4rem; color: #F8FAFC; font-size: 0.95rem;">
                                 <strong>Indexed Chunks:</strong> {bstats.get("total_chunks", 0):,} |
                                 <strong>Vocab:</strong> {bstats.get("vocab_size", 0):,} words
@@ -3026,9 +3066,7 @@ def main() -> None:
     # View 5: Agent Architecture
     # -------------------------------------------------------------------------
     elif nav_selection == "Agent Architecture":
-        st.markdown(
-            "### 🤖 Multi-Agent Architecture Blueprint (Session 10 Operational)"
-        )
+        st.markdown("### 🤖 Multi-Agent Architecture Blueprint")
         st.markdown(
             "Finova AI orchestrates specialized agents using LangGraph state graphs to deliver verified financial reports."
         )

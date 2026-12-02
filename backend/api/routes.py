@@ -266,23 +266,24 @@ def _evaluate_system_diagnostics(request: Request | None = None) -> dict[str, An
     db_diag: dict[str, Any]
     try:
         integrity = _db.check_integrity()
-        with _db.connection() as conn:
-            cur = conn.cursor()
-            chunk_count = 0
-            calc_count = 0
-            report_count = 0
-            try:
-                chunk_count = cur.execute(
-                    "SELECT count(*) FROM document_chunks"
-                ).fetchone()[0]
-                calc_count = cur.execute(
-                    "SELECT count(*) FROM financial_calculations"
-                ).fetchone()[0]
-                report_count = cur.execute(
-                    "SELECT count(*) FROM financial_research_reports"
-                ).fetchone()[0]
-            except Exception:
-                pass
+        chunk_count = 0
+        calc_count = 0
+        report_count = 0
+        if integrity["ok"]:
+            with _db.connection() as conn:
+                cur = conn.cursor()
+                try:
+                    chunk_count = cur.execute(
+                        "SELECT count(*) FROM document_chunks"
+                    ).fetchone()[0]
+                    calc_count = cur.execute(
+                        "SELECT count(*) FROM financial_calculations"
+                    ).fetchone()[0]
+                    report_count = cur.execute(
+                        "SELECT count(*) FROM financial_research_reports"
+                    ).fetchone()[0]
+                except Exception:
+                    pass
 
         db_diag = {
             "status": "Healthy" if integrity["ok"] else "Unavailable",
@@ -291,6 +292,8 @@ def _evaluate_system_diagnostics(request: Request | None = None) -> dict[str, An
             "integrity": integrity["integrity"],
             "schema_compatible": integrity["schema_compatible"],
             "schema_version": integrity["schema_version"],
+            "supported_schema_version": integrity.get("supported_schema_version"),
+            "compatibility_status": integrity.get("compatibility_status"),
             "tables_count": integrity["tables_count"],
             "missing_tables": integrity["missing_tables"],
             "document_chunks_count": chunk_count,

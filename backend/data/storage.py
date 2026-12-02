@@ -7,7 +7,7 @@ upsert transactions, and querying for companies, filings, and financial metrics.
 import json
 import sqlite3
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +21,10 @@ from config.settings import BASE_DIR, Settings, get_settings
 logger = get_logger("storage")
 
 SCHEMA_VERSION = 1
+SUPPORTED_SCHEMA_VERSIONS: frozenset[int] = frozenset({SCHEMA_VERSION})
+# Explicit registry of supported older-version -> current-version migration callables.
+# Any older version not present here is strictly rejected as incompatible (fail-closed).
+SUPPORTED_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
 
 REQUIRED_CORE_TABLES = (
     "companies",
@@ -54,6 +58,10 @@ class DatabaseCorruptionError(sqlite3.DatabaseError):
     """Raised when SQLite reports database corruption or fails integrity checks."""
 
 
+class DatabaseSchemaCompatibilityError(DatabaseCorruptionError):
+    """Raised when SQLite schema version or migration metadata is missing, unsupported, or invalid."""
+
+
 def get_db_file_path(settings: Settings | None = None) -> str:
     """Resolve database path from application settings.
 
@@ -83,7 +91,11 @@ class Database:
     """Manages SQLite connections, schema initialization, and transactional data operations."""
 
     def __init__(
-        self, db_path: str | None = None, settings: Settings | None = None
+        self,
+        db_path: str | None = None,
+        settings: Settings | None = None,
+        *,
+        initialize_schema: bool = True,
     ) -> None:
         self.settings = settings or get_settings()
         self.db_path = db_path or get_db_file_path(self.settings)
@@ -92,7 +104,8 @@ class Database:
             self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
             self._memory_conn.row_factory = sqlite3.Row
             self._memory_conn.execute("PRAGMA foreign_keys = ON;")
-        self.init_db()
+        if initialize_schema:
+            self.init_db()
 
     @contextmanager
     def connection(self) -> Generator[sqlite3.Connection, None, None]:
@@ -167,6 +180,9 @@ class Database:
                     logger.error("SQLite transaction lock error on %s: %s", self.db_path, exc)
                     raise DatabaseLockError(str(exc)) from exc
                 raise
+            except DatabaseSchemaCompatibilityError:
+                conn.rollback()
+                raise
             except sqlite3.DatabaseError as exc:
                 conn.rollback()
                 logger.error("SQLite database error during transaction on %s: %s", self.db_path, exc)
@@ -177,10 +193,146 @@ class Database:
             finally:
                 conn.close()
 
+    @staticmethod
+    def _inspect_schema_migrations(cur: sqlite3.Cursor) -> dict[str, Any]:
+        """Inspect schema_migrations table strictly and read-only without mutating the database."""
+        existing_tables = {
+            row[0]
+            for row in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            ).fetchall()
+        }
+        if "schema_migrations" not in existing_tables:
+            return {
+                "compatible": False,
+                "schema_version": None,
+                "status": "missing_migrations_table",
+                "error": "Required migration metadata table 'schema_migrations' is missing.",
+            }
+
+        try:
+            cols = {
+                row[1]
+                for row in cur.execute("PRAGMA table_info(schema_migrations);").fetchall()
+            }
+            if "version" not in cols:
+                return {
+                    "compatible": False,
+                    "schema_version": None,
+                    "status": "invalid_migration_metadata",
+                    "error": "Migration table 'schema_migrations' lacks required 'version' column.",
+                }
+            rows = cur.execute(
+                "SELECT version FROM schema_migrations ORDER BY rowid ASC;"
+            ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            return {
+                "compatible": False,
+                "schema_version": None,
+                "status": "unreadable_migration_metadata",
+                "error": f"Failed to read 'schema_migrations': {exc}",
+            }
+
+        if not rows:
+            return {
+                "compatible": False,
+                "schema_version": None,
+                "status": "empty_migrations_table",
+                "error": "Migration table 'schema_migrations' contains no applied versions.",
+            }
+
+        versions: list[int] = []
+        for row in rows:
+            raw_ver = row[0]
+            if type(raw_ver) is not int or raw_ver < 1:
+                return {
+                    "compatible": False,
+                    "schema_version": None,
+                    "status": "invalid_migration_version",
+                    "error": f"Invalid schema migration version value detected: {raw_ver!r}. Expected positive integer.",
+                }
+            versions.append(raw_ver)
+
+        current_ver = max(versions)
+        if current_ver > SCHEMA_VERSION:
+            return {
+                "compatible": False,
+                "schema_version": current_ver,
+                "status": "newer_unsupported_version",
+                "error": (
+                    f"Database schema version v{current_ver} is newer than supported "
+                    f"application schema v{SCHEMA_VERSION}; upgrade the application."
+                ),
+            }
+
+        if current_ver in SUPPORTED_SCHEMA_VERSIONS:
+            return {
+                "compatible": True,
+                "schema_version": current_ver,
+                "status": "compatible",
+                "error": None,
+            }
+
+        if current_ver in SUPPORTED_MIGRATIONS:
+            return {
+                "compatible": False,
+                "schema_version": current_ver,
+                "status": "migration_required",
+                "migratable": True,
+                "error": (
+                    f"Database schema version v{current_ver} requires migration to v{SCHEMA_VERSION}."
+                ),
+            }
+
+        return {
+            "compatible": False,
+            "schema_version": current_ver,
+            "status": "older_unsupported_version",
+            "error": (
+                f"Database schema version v{current_ver} is an unsupported older version "
+                f"(no migration available to v{SCHEMA_VERSION})."
+            ),
+        }
+
     def init_db(self) -> None:
-        """Create necessary database tables and performance indexes if not present."""
+        """Create necessary database tables and performance indexes if not present.
+
+        Refuses to overwrite, downgrade, or fabricate migration metadata on an
+        incompatible or corrupted existing database.
+        """
         with self.connection() as conn:
             cursor = conn.cursor()
+
+            # Check existing non-internal tables before creating/mutating anything
+            preexisting_tables = {
+                row[0]
+                for row in cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+                ).fetchall()
+            }
+            if preexisting_tables:
+                mig_audit = self._inspect_schema_migrations(cursor)
+                if mig_audit["status"] == "migration_required" and mig_audit.get("migratable"):
+                    from_ver = int(mig_audit["schema_version"])
+                    logger.info(
+                        "Applying supported SQLite schema migration v%d -> v%d...",
+                        from_ver,
+                        SCHEMA_VERSION,
+                    )
+                    SUPPORTED_MIGRATIONS[from_ver](conn)
+                elif not mig_audit["compatible"]:
+                    raise DatabaseSchemaCompatibilityError(
+                        f"Refusing to initialize incompatible existing database: {mig_audit['error']}"
+                    )
+                else:
+                    missing_core = [
+                        t for t in REQUIRED_CORE_TABLES if t not in preexisting_tables
+                    ]
+                    if missing_core:
+                        raise DatabaseSchemaCompatibilityError(
+                            "Refusing to initialize existing database with missing required tables: "
+                            + ", ".join(missing_core)
+                        )
 
             # 1. Companies Table
             cursor.execute(
@@ -895,10 +1047,11 @@ class Database:
         logger.info("Database initialized successfully at: %s", self.db_path)
 
     def check_integrity(self) -> dict[str, Any]:
-        """Validate SQLite database connectivity, quick integrity check, and schema completeness.
+        """Validate SQLite database connectivity, quick integrity, table completeness, and schema version.
 
-        Never mutates or deletes an existing database file on failure.
+        Strictly read-only: never mutates, upgrades, downgrades, or deletes an existing database file.
         """
+        db_label = ":memory:" if self.db_path == ":memory:" else Path(self.db_path).name
         try:
             with self.connection() as conn:
                 cur = conn.cursor()
@@ -913,37 +1066,51 @@ class Database:
                 missing_tables = [
                     t for t in REQUIRED_CORE_TABLES if t not in existing_tables
                 ]
-                mig_row = None
-                if "schema_migrations" in existing_tables:
-                    mig_row = cur.execute(
-                        "SELECT MAX(version) FROM schema_migrations;"
-                    ).fetchone()
-                schema_version = int(mig_row[0]) if mig_row and mig_row[0] is not None else 0
+                mig_audit = self._inspect_schema_migrations(cur)
+                schema_version = mig_audit["schema_version"]
+                tables_ok = len(missing_tables) == 0
+                integrity_ok = integrity_str.lower() == "ok"
+                version_ok = bool(mig_audit["compatible"])
 
-                is_ok = integrity_str.lower() == "ok" and len(missing_tables) == 0
+                is_ok = integrity_ok and tables_ok and version_ok
+                if not integrity_ok:
+                    compat_status = "corrupt_database"
+                    err_msg = f"SQLite quick_check failed for '{db_label}': {integrity_str}"
+                elif not version_ok:
+                    compat_status = mig_audit["status"]
+                    err_msg = str(mig_audit["error"])
+                elif not tables_ok:
+                    compat_status = "missing_required_tables"
+                    err_msg = (
+                        f"Missing required core tables in '{db_label}': {missing_tables}"
+                    )
+                else:
+                    compat_status = "compatible"
+                    err_msg = None
+
                 return {
                     "ok": is_ok,
                     "integrity": integrity_str,
-                    "schema_compatible": len(missing_tables) == 0,
+                    "schema_compatible": version_ok and tables_ok,
                     "schema_version": schema_version,
+                    "supported_schema_version": SCHEMA_VERSION,
+                    "compatibility_status": compat_status,
                     "tables_count": len(existing_tables),
                     "missing_tables": missing_tables,
-                    "error": None
-                    if is_ok
-                    else (
-                        f"Integrity='{integrity_str}', missing_tables={missing_tables}"
-                    ),
+                    "error": err_msg,
                 }
         except Exception as exc:
-            logger.error("Database integrity check failed for %s: %s", self.db_path, exc)
+            logger.error("Database integrity check failed for %s: %s", db_label, exc)
             return {
                 "ok": False,
                 "integrity": "error",
                 "schema_compatible": False,
-                "schema_version": 0,
+                "schema_version": None,
+                "supported_schema_version": SCHEMA_VERSION,
+                "compatibility_status": "corrupt_database",
                 "tables_count": 0,
                 "missing_tables": list(REQUIRED_CORE_TABLES),
-                "error": str(exc),
+                "error": f"Database check failed for '{db_label}': {type(exc).__name__}",
             }
 
     def save_company(self, company_data: dict[str, Any]) -> None:
