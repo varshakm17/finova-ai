@@ -40,7 +40,7 @@ class BM25IndexingService:
             version=self.settings.BM25_TOKENIZER_VERSION
         )
         self.bm25_index = bm25_index or BM25Index(
-            index_dir=self.settings.BM25_INDEX_DIR,
+            index_dir=self.settings.resolve_path(self.settings.BM25_INDEX_DIR),
             tokenizer=self.tokenizer,
             k1=self.settings.BM25_K1,
             b=self.settings.BM25_B,
@@ -256,23 +256,28 @@ class BM25IndexingService:
 
         total_discovered = 0
         total_newly_indexed = 0
+        total_updated_indexed = 0
         total_failed = 0
 
         for t in tickers:
             summary = self.index_company_chunks(ticker=t, force_reindex=True)
             total_discovered += summary.total_discovered
             total_newly_indexed += summary.newly_indexed
+            total_updated_indexed += summary.updated_indexed
             total_failed += summary.failed
 
         elapsed = time.perf_counter() - start_time
-        msg = f"Rebuilt BM25 index across {len(tickers)} companies: {total_newly_indexed} chunks indexed."
+        msg = (
+            f"Rebuilt BM25 index across {len(tickers)} companies: "
+            f"{total_newly_indexed + total_updated_indexed} chunks indexed."
+        )
 
         return BM25IndexingSummary(
             ticker=None,
             total_discovered=total_discovered,
             already_indexed=0,
             newly_indexed=total_newly_indexed,
-            updated_indexed=0,
+            updated_indexed=total_updated_indexed,
             removed=0,
             failed=total_failed,
             tokenizer_version=self.tokenizer.version,

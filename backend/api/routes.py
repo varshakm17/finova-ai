@@ -4,12 +4,19 @@ Provides health diagnostics, company identity resolution, filing discovery,
 financial observations, and SEC filing document ingestion & chunking.
 """
 
+import hashlib
+import importlib.metadata
 import json
+import platform
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from backend.agents.agent_models import (
@@ -30,7 +37,7 @@ from backend.data.sec_client import (
     SECNotFoundError,
     SECRateLimitError,
 )
-from backend.data.storage import Database
+from backend.data.storage import Database, DatabaseCorruptionError, DatabaseLockError
 from backend.evaluation.evidence_report import EvidenceReportGenerator
 from backend.evaluation.evidence_validator import EvidenceQualityValidator
 from backend.evaluation.retrieval_comparison import RetrievalComparator
@@ -83,7 +90,12 @@ from backend.retrieval.retrieval_models import (
 from backend.retrieval.semantic_search import SemanticSearchService
 from backend.utils.logger import get_logger
 from backend.verification import VerificationRun, VerificationService
-from config.settings import get_settings
+from config.settings import (
+    BASE_DIR,
+    StartupConfigurationError,
+    get_settings,
+    validate_startup_configuration,
+)
 from evaluation.evaluation_models import (
     EvaluationRunRequest,
 )
@@ -160,6 +172,276 @@ _rag_service = RAGService(
     database=_db,
     settings=_settings,
 )
+
+# In-flight guard against duplicate concurrent report-generation requests
+_active_report_requests_lock = threading.Lock()
+_active_report_requests: set[str] = set()
+
+
+def _resolve_git_commit_short() -> str:
+    """Safely inspect current short Git commit hash if .git metadata is available."""
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _package_version(pkg_name: str) -> str:
+    """Safely resolve installed Python package version."""
+    try:
+        return importlib.metadata.version(pkg_name)
+    except importlib.metadata.PackageNotFoundError:
+        return "not-installed"
+    except Exception:
+        return "unknown"
+
+
+def _probe_llm_status(provider: Any, settings: Any) -> dict[str, Any]:
+    """Non-blocking probe of configured LLM provider availability."""
+    provider_name = getattr(provider, "provider_name", settings.LLM_PROVIDER)
+    model_name = getattr(provider, "model_name", settings.OLLAMA_MODEL)
+    is_mock = str(provider_name).lower() == "mock"
+    reachable = False
+    model_available: bool | None = None
+    try:
+        reachable = bool(provider.health_check())
+        if reachable and hasattr(provider, "is_model_available"):
+            model_available = bool(provider.is_model_available(model_name))
+    except Exception:
+        reachable = False
+
+    return {
+        "status": "Healthy" if reachable else ("Mock" if is_mock else "Unavailable"),
+        "optional": True,
+        "provider": provider_name,
+        "provider_class": type(provider).__name__,
+        "model_name": model_name,
+        "base_url": getattr(provider, "base_url", settings.OLLAMA_BASE_URL),
+        "reachable": reachable,
+        "model_available": model_available,
+        "timeout_seconds": getattr(settings, "LLM_REQUEST_TIMEOUT", 60.0),
+        "notice": None
+        if reachable
+        else "Local LLM provider is not reachable. Offline deterministic workflows, verification, and mock-mode remain operational; live Ollama synthesis is unavailable.",
+    }
+
+
+def _evaluate_system_diagnostics(request: Request | None = None) -> dict[str, Any]:
+    """Collect unified, secret-free readiness and subsystem diagnostics."""
+    from datetime import UTC, datetime
+
+    app_settings = (
+        getattr(request.app.state, "settings", None)
+        if request is not None and hasattr(request, "app")
+        else None
+    )
+    settings = app_settings or get_settings()
+    now_iso = datetime.now(UTC).isoformat()
+    uptime = round(time.time() - START_TIME, 2)
+
+    # 1. Configuration validation
+    config_warnings: list[str] = []
+    config_valid = True
+    config_error: str | None = None
+    try:
+        cfg_audit = validate_startup_configuration(
+            settings, strict_production=True, check_writable_dirs=True
+        )
+        config_warnings = cfg_audit.get("warnings", [])
+    except StartupConfigurationError as exc:
+        config_valid = False
+        config_error = str(exc)
+
+    # 2. Database connectivity & integrity
+    db_diag: dict[str, Any]
+    try:
+        integrity = _db.check_integrity()
+        with _db.connection() as conn:
+            cur = conn.cursor()
+            chunk_count = 0
+            calc_count = 0
+            report_count = 0
+            try:
+                chunk_count = cur.execute(
+                    "SELECT count(*) FROM document_chunks"
+                ).fetchone()[0]
+                calc_count = cur.execute(
+                    "SELECT count(*) FROM financial_calculations"
+                ).fetchone()[0]
+                report_count = cur.execute(
+                    "SELECT count(*) FROM financial_research_reports"
+                ).fetchone()[0]
+            except Exception:
+                pass
+
+        db_diag = {
+            "status": "Healthy" if integrity["ok"] else "Unavailable",
+            "driver": "sqlite3",
+            "connection": "verified" if integrity["ok"] else "failed",
+            "integrity": integrity["integrity"],
+            "schema_compatible": integrity["schema_compatible"],
+            "schema_version": integrity["schema_version"],
+            "tables_count": integrity["tables_count"],
+            "missing_tables": integrity["missing_tables"],
+            "document_chunks_count": chunk_count,
+            "financial_calculations_count": calc_count,
+            "research_reports_count": report_count,
+            "wal_mode": settings.DATABASE_WAL_MODE,
+        }
+        if integrity.get("error"):
+            db_diag["error"] = integrity["error"]
+    except Exception as exc:
+        db_diag = {
+            "status": "Unavailable",
+            "driver": "sqlite3",
+            "connection": "failed",
+            "integrity": "error",
+            "schema_compatible": False,
+            "error": str(exc),
+        }
+
+    # 3. Vector Index & Sparse BM25 Integrity
+    dense_integrity: dict[str, Any] = {
+        "status": "unknown",
+        "valid": False,
+        "total_vectors": 0,
+        "issues": [],
+    }
+    sparse_integrity: dict[str, Any] = {
+        "status": "unknown",
+        "valid": False,
+        "total_chunks": 0,
+        "issues": [],
+    }
+    total_embeddings = 0
+    total_bm25_docs = 0
+
+    try:
+        dense_integrity = _indexing_service.validate_index_integrity()
+        total_embeddings = _indexing_service.get_index_stats().index_size
+    except Exception as exc:
+        dense_integrity = {
+            "status": "error",
+            "valid": False,
+            "total_vectors": 0,
+            "issues": [str(exc)],
+        }
+
+    try:
+        sparse_integrity = _bm25_indexing_service.bm25_index.validate_index_integrity()
+        total_bm25_docs = _bm25_indexing_service.get_index_stats().total_chunks
+    except Exception as exc:
+        sparse_integrity = {
+            "status": "error",
+            "valid": False,
+            "total_chunks": 0,
+            "issues": [str(exc)],
+        }
+
+    dense_status = "Healthy" if dense_integrity.get("valid", False) else "Degraded"
+    sparse_status = "Healthy" if sparse_integrity.get("valid", False) else "Degraded"
+
+    # 4. SEC Client Subsystem Check
+    sec_diag: dict[str, Any]
+    try:
+        from backend.data.sec_client import (
+            is_placeholder_user_agent,
+            mask_user_agent,
+            validate_user_agent,
+        )
+
+        validate_user_agent(settings.SEC_USER_AGENT, allow_placeholder=True)
+        is_placeholder = is_placeholder_user_agent(settings.SEC_USER_AGENT)
+        filings_dir = settings.resolve_path(settings.FILINGS_STORAGE_DIR)
+        filings_dir.mkdir(parents=True, exist_ok=True)
+        sec_diag = {
+            "status": "Healthy" if not is_placeholder else "Degraded",
+            "optional_for_offline": True,
+            "user_agent_valid": True,
+            "is_placeholder": is_placeholder,
+            "declared_user_agent": mask_user_agent(settings.SEC_USER_AGENT),
+            "filings_cache_directory": str(filings_dir),
+            "cache_writable": filings_dir.exists(),
+            "fair_access_rps": 8.0,
+        }
+        if is_placeholder:
+            sec_diag["notice"] = (
+                "SEC_USER_AGENT contains a placeholder contact identity. "
+                "Configure your actual identity in .env before performing live SEC requests."
+            )
+    except Exception as exc:
+        from backend.data.sec_client import mask_user_agent
+
+        sec_diag = {
+            "status": "Degraded",
+            "optional_for_offline": True,
+            "user_agent_valid": False,
+            "declared_user_agent": mask_user_agent(settings.SEC_USER_AGENT),
+            "error": str(exc),
+        }
+
+    # 5. LLM & Embedding Providers
+    llm_diag = _probe_llm_status(_llm_provider, settings)
+    emb_meta = _indexing_service.embedding_service.get_model_metadata()
+    embedding_diag = {
+        "status": "Healthy",
+        **emb_meta,
+    }
+
+    # 6. Aggregate Readiness & Overall Status
+    mandatory_ok = (
+        config_valid
+        and db_diag["status"] == "Healthy"
+        and dense_integrity.get("valid", False)
+        and sparse_integrity.get("valid", False)
+    )
+    if db_diag["status"] != "Healthy" or not config_valid:
+        overall_status = "Unavailable"
+        readiness_state = "NOT_READY"
+    elif (
+        not dense_integrity.get("valid", False)
+        or not sparse_integrity.get("valid", False)
+    ):
+        overall_status = "Degraded"
+        readiness_state = "NOT_READY"
+    elif sec_diag["status"] != "Healthy" or not llm_diag["reachable"]:
+        overall_status = "Degraded"
+        readiness_state = "READY_DEGRADED"
+    else:
+        overall_status = "Healthy"
+        readiness_state = "READY"
+
+    return {
+        "timestamp": now_iso,
+        "uptime_seconds": uptime,
+        "settings": settings,
+        "config_valid": config_valid,
+        "config_error": config_error,
+        "config_warnings": config_warnings,
+        "mandatory_ok": mandatory_ok,
+        "overall_status": overall_status,
+        "readiness_state": readiness_state,
+        "db_diag": db_diag,
+        "sec_diag": sec_diag,
+        "dense_integrity": dense_integrity,
+        "sparse_integrity": sparse_integrity,
+        "dense_status": dense_status,
+        "sparse_status": sparse_status,
+        "total_embeddings": total_embeddings,
+        "total_bm25_docs": total_bm25_docs,
+        "llm_diag": llm_diag,
+        "embedding_diag": embedding_diag,
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -305,155 +587,55 @@ class DocumentChunkResponse(BaseModel):
     description="Returns full operational status, subsystem diagnostics, uptime, and active configuration.",
     tags=["Diagnostics"],
 )
-def get_health() -> HealthResponse:
+def get_health(request: Request) -> HealthResponse:
     """Retrieve current service health, subsystem diagnostics, and runtime metadata."""
-    from datetime import UTC, datetime
+    diag = _evaluate_system_diagnostics(request)
+    settings = diag["settings"]
 
-    settings = get_settings()
-    now_iso = datetime.now(UTC).isoformat()
-    uptime = round(time.time() - START_TIME, 2)
-
-    subsystems: dict[str, Any] = {}
-    overall_status = "Healthy"
-
-    # 1. Database Subsystem Check
-    try:
-        with _db.connection() as conn:
-            cur = conn.cursor()
-            table_count = cur.execute(
-                "SELECT count(*) FROM sqlite_master WHERE type='table'"
-            ).fetchone()[0]
-            chunk_count = 0
-            calc_count = 0
-            try:
-                chunk_count = cur.execute(
-                    "SELECT count(*) FROM document_chunks"
-                ).fetchone()[0]
-                calc_count = cur.execute(
-                    "SELECT count(*) FROM financial_calculations"
-                ).fetchone()[0]
-            except Exception:
-                pass
-        subsystems["database"] = {
-            "status": "Healthy",
-            "driver": "sqlite3",
-            "tables_count": table_count,
-            "document_chunks_count": chunk_count,
-            "financial_calculations_count": calc_count,
-            "connection": "verified",
-        }
-    except Exception as exc:
-        subsystems["database"] = {
-            "status": "Unavailable",
-            "driver": "sqlite3",
-            "error": str(exc),
-            "connection": "failed",
-        }
-        overall_status = "Unavailable"
-
-    # 2. SEC Client Subsystem Check
-    try:
-        from backend.data.sec_client import (
-            is_placeholder_user_agent,
-            mask_user_agent,
-            validate_user_agent,
-        )
-
-        validate_user_agent(settings.SEC_USER_AGENT, allow_placeholder=True)
-        is_placeholder = is_placeholder_user_agent(settings.SEC_USER_AGENT)
-        filings_dir = Path(settings.FILINGS_STORAGE_DIR)
-        filings_dir.mkdir(parents=True, exist_ok=True)
-        subsystems["sec_client"] = {
-            "status": "Healthy" if not is_placeholder else "Degraded",
-            "user_agent_valid": True,
-            "is_placeholder": is_placeholder,
-            "declared_user_agent": mask_user_agent(settings.SEC_USER_AGENT),
-            "filings_cache_directory": str(filings_dir),
-            "cache_writable": filings_dir.exists(),
-            "fair_access_rps": 8.0,
-        }
-        if is_placeholder:
-            subsystems["sec_client"]["notice"] = (
-                "SEC_USER_AGENT contains a placeholder contact identity. "
-                "Configure your actual identity in .env before performing live SEC requests."
-            )
-            if overall_status != "Unavailable":
-                overall_status = "Degraded"
-    except Exception as exc:
-        from backend.data.sec_client import mask_user_agent
-
-        subsystems["sec_client"] = {
-            "status": "Degraded",
-            "user_agent_valid": False,
-            "declared_user_agent": mask_user_agent(settings.SEC_USER_AGENT),
-            "error": str(exc),
-        }
-        if overall_status != "Unavailable":
-            overall_status = "Degraded"
-
-    # 3. Retrieval Index Subsystem Check
-    dense_status = "Healthy"
-    sparse_status = "Healthy"
-    total_embeddings = 0
-    total_bm25_docs = 0
-    try:
-        total_embeddings = _indexing_service.get_stats().total_embeddings
-    except Exception:
-        dense_status = "Degraded"
-    try:
-        total_bm25_docs = _bm25_indexing_service.get_stats().total_documents
-    except Exception:
-        sparse_status = "Degraded"
-
-    subsystems["retrieval_index"] = {
-        "status": "Healthy"
-        if (dense_status == "Healthy" and sparse_status == "Healthy")
-        else "Degraded",
-        "dense_faiss": {
-            "status": dense_status,
-            "total_embeddings": total_embeddings,
-            "dimension": settings.EMBEDDING_DIMENSION,
-            "model_name": settings.EMBEDDING_MODEL_NAME,
+    subsystems = {
+        "database": diag["db_diag"],
+        "sec_client": diag["sec_diag"],
+        "retrieval_index": {
+            "status": "Healthy"
+            if (diag["dense_status"] == "Healthy" and diag["sparse_status"] == "Healthy")
+            else "Degraded",
+            "dense_faiss": {
+                "status": diag["dense_status"],
+                "integrity": diag["dense_integrity"].get("status"),
+                "total_embeddings": diag["total_embeddings"],
+                "dimension": settings.EMBEDDING_DIMENSION,
+                "model_name": settings.EMBEDDING_MODEL_NAME,
+                "issues": diag["dense_integrity"].get("issues", []),
+            },
+            "sparse_bm25": {
+                "status": diag["sparse_status"],
+                "integrity": diag["sparse_integrity"].get("status"),
+                "indexed_documents": diag["total_bm25_docs"],
+                "k1": settings.BM25_K1,
+                "b": settings.BM25_B,
+                "issues": diag["sparse_integrity"].get("issues", []),
+            },
+            "cross_encoder_reranker": {
+                "status": "Healthy" if settings.RERANKER_ENABLED else "Disabled",
+                "enabled": settings.RERANKER_ENABLED,
+                "model_name": settings.RERANKER_MODEL_NAME,
+            },
         },
-        "sparse_bm25": {
-            "status": sparse_status,
-            "indexed_documents": total_bm25_docs,
-            "k1": settings.BM25_K1,
-            "b": settings.BM25_B,
-        },
-        "cross_encoder_reranker": {
+        "embedding_provider": diag["embedding_diag"],
+        "llm_provider": diag["llm_diag"],
+        "verification_service": {
             "status": "Healthy",
-            "model_name": getattr(
-                settings,
-                "RERANKER_MODEL_NAME",
-                "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            "engine": "Deterministic Anti-Hallucination Claim & Receipt Verifier",
+            "numeric_tolerance_pct": getattr(
+                settings, "VERIFICATION_NUMERIC_TOLERANCE_PCT", 1.0
             ),
+            "max_regeneration_attempts": getattr(
+                settings, "VERIFICATION_MAX_REGENERATION_ATTEMPTS", 1
+            ),
+            "version": getattr(settings, "VERIFICATION_VERSION", "0.1.0"),
         },
     }
 
-    # 4. LLM Provider Subsystem Check
-    subsystems["llm_provider"] = {
-        "status": "Healthy",
-        "provider_class": type(_llm_provider).__name__,
-        "model_name": getattr(_llm_provider, "model_name", "local-ollama"),
-        "timeout_seconds": getattr(settings, "OLLAMA_TIMEOUT_SECONDS", 60.0),
-    }
-
-    # 5. Verification Engine Subsystem Check
-    subsystems["verification_service"] = {
-        "status": "Healthy",
-        "engine": "Deterministic Anti-Hallucination Claim & Receipt Verifier",
-        "numeric_tolerance_pct": getattr(
-            settings, "VERIFICATION_NUMERIC_TOLERANCE_PCT", 1.0
-        ),
-        "max_regeneration_attempts": getattr(
-            settings, "VERIFICATION_MAX_REGENERATION_ATTEMPTS", 1
-        ),
-        "version": getattr(settings, "VERIFICATION_VERSION", "0.1.0"),
-    }
-
-    # 6. Active Masked Configuration (Zero Secret Leakage)
-    masked_db = "sqlite:///./finova.db"
     if "finova.db" in settings.DATABASE_URL:
         masked_db = "sqlite:///./finova.db"
     elif "memory" in settings.DATABASE_URL:
@@ -476,17 +658,163 @@ def get_health() -> HealthResponse:
         "DATABASE_URL": masked_db,
     }
 
+    overall_status = diag["overall_status"]
     return HealthResponse(
         status="healthy" if overall_status != "Unavailable" else "unavailable",
         overall_status=overall_status,
         app_name=settings.APP_NAME,
         version=settings.APP_VERSION,
         environment=settings.APP_ENV,
-        timestamp=now_iso,
-        uptime_seconds=uptime,
+        timestamp=diag["timestamp"],
+        uptime_seconds=diag["uptime_seconds"],
         subsystems=subsystems,
         config=active_config,
     )
+
+
+@router.get(
+    "/health/live",
+    summary="Process Liveness Probe",
+    description="Confirms the FastAPI backend process is running and responsive.",
+    tags=["Diagnostics"],
+)
+def get_liveness(request: Request) -> dict[str, Any]:
+    """Liveness check: indicates whether the API process is alive."""
+    app_settings = (
+        getattr(request.app.state, "settings", None)
+        if hasattr(request, "app")
+        else None
+    )
+    settings = app_settings or get_settings()
+    return {
+        "status": "alive",
+        "app_name": settings.APP_NAME,
+        "version": settings.APP_VERSION,
+        "environment": settings.APP_ENV,
+        "uptime_seconds": round(time.time() - START_TIME, 2),
+    }
+
+
+@router.get(
+    "/health/ready",
+    summary="Workload Readiness Probe",
+    description="Validates mandatory dependencies (config, directories, database schema/integrity, vector indexes) before accepting workload.",
+    tags=["Diagnostics"],
+)
+def get_readiness(request: Request) -> JSONResponse:
+    """Readiness check: returns HTTP 200 when safe to accept workload, HTTP 503 otherwise."""
+    diag = _evaluate_system_diagnostics(request)
+    settings = diag["settings"]
+    ready = bool(diag["mandatory_ok"])
+
+    payload = {
+        "ready": ready,
+        "status": "ready" if ready else "not_ready",
+        "readiness_state": diag["readiness_state"],
+        "app_name": settings.APP_NAME,
+        "version": settings.APP_VERSION,
+        "environment": settings.APP_ENV,
+        "timestamp": diag["timestamp"],
+        "checks": {
+            "configuration": {
+                "valid": diag["config_valid"],
+                "error": diag["config_error"],
+                "warnings": diag["config_warnings"],
+            },
+            "database": {
+                "status": diag["db_diag"].get("status"),
+                "schema_compatible": diag["db_diag"].get("schema_compatible"),
+                "integrity": diag["db_diag"].get("integrity"),
+            },
+            "vector_index": {
+                "dense_status": diag["dense_integrity"].get("status"),
+                "dense_valid": diag["dense_integrity"].get("valid"),
+                "sparse_status": diag["sparse_integrity"].get("status"),
+                "sparse_valid": diag["sparse_integrity"].get("valid"),
+            },
+        },
+        "optional_dependencies": {
+            "llm_provider": {
+                "status": diag["llm_diag"].get("status"),
+                "reachable": diag["llm_diag"].get("reachable"),
+                "optional": True,
+            },
+            "sec_client": {
+                "status": diag["sec_diag"].get("status"),
+                "user_agent_valid": diag["sec_diag"].get("user_agent_valid"),
+                "optional_for_offline": True,
+            },
+        },
+    }
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content=payload,
+    )
+
+
+@router.get(
+    "/diagnostics",
+    summary="Deployment & Operational Diagnostics",
+    description="Returns secret-free runtime diagnostics covering versions, config validation, database, vector indexes, embedding/LLM providers, and frontend connectivity.",
+    tags=["Diagnostics"],
+)
+def get_diagnostics(request: Request) -> dict[str, Any]:
+    """Safe operational diagnostics with strict zero-secret leakage guarantees."""
+    diag = _evaluate_system_diagnostics(request)
+    settings = diag["settings"]
+    startup_diag = (
+        getattr(request.app.state, "startup_diagnostics", None)
+        if hasattr(request, "app")
+        else None
+    )
+
+    return {
+        "timestamp": diag["timestamp"],
+        "uptime_seconds": diag["uptime_seconds"],
+        "application": {
+            "name": settings.APP_NAME,
+            "version": settings.APP_VERSION,
+            "environment": settings.APP_ENV,
+            "git_commit": _resolve_git_commit_short(),
+            "startup_diagnostics": startup_diag,
+        },
+        "runtime": {
+            "python_version": sys.version.split()[0],
+            "platform": platform.platform(),
+            "dependencies": {
+                "fastapi": _package_version("fastapi"),
+                "pydantic": _package_version("pydantic"),
+                "httpx": _package_version("httpx"),
+                "numpy": _package_version("numpy"),
+                "streamlit": _package_version("streamlit"),
+                "sentence_transformers": _package_version("sentence-transformers"),
+            },
+        },
+        "configuration": {
+            "valid": diag["config_valid"],
+            "error": diag["config_error"],
+            "warnings": diag["config_warnings"],
+            "debug_mode": settings.DEBUG,
+            "wal_mode": settings.DATABASE_WAL_MODE,
+        },
+        "database": diag["db_diag"],
+        "vector_index": {
+            "dense": diag["dense_integrity"],
+            "sparse_bm25": diag["sparse_integrity"],
+        },
+        "embedding_provider": diag["embedding_diag"],
+        "llm_provider": diag["llm_diag"],
+        "frontend_connectivity": {
+            "resolved_backend_api_url": settings.resolve_backend_api_url(),
+            "cors_origins": settings.get_cors_origins(),
+            "cors_allow_credentials": settings.CORS_ALLOW_CREDENTIALS,
+        },
+        "deployment_readiness": {
+            "ready": diag["mandatory_ok"],
+            "state": diag["readiness_state"],
+            "overall_status": diag["overall_status"],
+        },
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -1072,11 +1400,13 @@ def calculate_company_financial_metrics(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Error executing calculations for %s: %s", clean_ticker, exc)
+        logger.error("Error executing calculations for %s: %s", clean_ticker, exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to execute financial calculations: {exc}",
+            detail="Failed to execute financial calculations due to an internal error.",
         ) from exc
 
     return summary
@@ -1227,11 +1557,13 @@ def index_company_embeddings(
             force_reindex=effective_force,
         )
         return summary
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Error indexing embeddings for %s: %s", clean_ticker, exc)
+        logger.error("Error indexing embeddings for %s: %s", clean_ticker, exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate embeddings: {exc}",
+            detail="Failed to generate embeddings due to an internal error.",
         ) from exc
 
 
@@ -1294,11 +1626,13 @@ def semantic_search(request: SemanticSearchRequest) -> list[SemanticSearchResult
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Error executing semantic search: %s", exc)
+        logger.error("Error executing semantic search: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Semantic search failed: {exc}",
+            detail="Semantic search failed due to an internal error.",
         ) from exc
 
 
@@ -1364,11 +1698,13 @@ def index_company_bm25(
             force_reindex=effective_force,
         )
         return summary
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Error indexing BM25 for %s: %s", clean_ticker, exc)
+        logger.error("Error indexing BM25 for %s: %s", clean_ticker, exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to generate BM25 index: {exc}",
+            detail="Failed to generate BM25 index due to an internal error.",
         ) from exc
 
 
@@ -1430,11 +1766,13 @@ def sparse_search(request: BM25SearchRequest) -> list[BM25SearchResult]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Error executing BM25 sparse search: %s", exc)
+        logger.error("Error executing BM25 sparse search: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"BM25 sparse search failed: {exc}",
+            detail="BM25 sparse search failed due to an internal error.",
         ) from exc
 
 
@@ -1479,11 +1817,13 @@ def hybrid_search(request: HybridSearchRequest) -> HybridSearchResponse:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Error executing hybrid search: %s", exc)
+        logger.error("Error executing hybrid search: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Hybrid search failed: {exc}",
+            detail="Hybrid search failed due to an internal error.",
         ) from exc
 
 
@@ -1624,10 +1964,10 @@ def run_retrieval_evaluation(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Error executing retrieval evaluation: %s", exc)
+        logger.error("Error executing retrieval evaluation: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Retrieval evaluation failed: {exc}",
+            detail="Retrieval evaluation failed due to an internal error.",
         ) from exc
 
 
@@ -1667,10 +2007,10 @@ def compare_retrieval_methods(
             detail=str(exc),
         ) from exc
     except Exception as exc:
-        logger.error("Error comparing retrieval methods: %s", exc)
+        logger.error("Error comparing retrieval methods: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Retrieval comparison failed: {exc}",
+            detail="Retrieval comparison failed due to an internal error.",
         ) from exc
 
 
@@ -1726,10 +2066,10 @@ def validate_evidence(
         return _evidence_validator.validate_chunks(candidates_to_validate)
 
     except Exception as exc:
-        logger.error("Error validating evidence: %s", exc)
+        logger.error("Error validating evidence: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Evidence validation failed: {exc}",
+            detail="Evidence validation failed due to an internal error.",
         ) from exc
 
 
@@ -1779,11 +2119,13 @@ def ask_financial_question(request: RAGRequest) -> RAGAnswer:
     """Execute evidence-grounded RAG query."""
     try:
         return _rag_service.ask(request)
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Error processing RAG request: %s", exc)
+        logger.error("Error processing RAG request: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"RAG query execution failed: {exc}",
+            detail="RAG query execution failed due to an internal error.",
         ) from exc
 
 
@@ -1884,11 +2226,13 @@ def verify_research_answer(answer_id: str) -> VerificationRun:
             persist=True,
         )
         return run
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Error running verification for answer %s: %s", answer_id, exc)
+        logger.error("Error running verification for answer %s: %s", answer_id, exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Verification failed: {exc}",
+            detail="Verification failed due to an internal error.",
         ) from exc
 
 
@@ -1907,11 +2251,18 @@ def run_agent_workflow(request: AgentRunRequest) -> AgentRunResponse:
     try:
         engine = get_orchestration_engine()
         return engine.run(request)
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:
         logger.error("Error executing multi-agent workflow: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Multi-agent workflow execution failed: {exc}",
+            detail="Multi-agent workflow execution failed due to an internal error.",
         ) from exc
 
 
@@ -1962,18 +2313,46 @@ def list_agent_workflows(
 def generate_research_report(
     request: ReportGenerationRequest,
 ) -> ReportGenerationResponse:
-    """Execute end-to-end autonomous financial research brief generation."""
+    """Execute end-to-end autonomous financial research brief generation with duplicate-request protection."""
+    dedup_raw = "|".join(
+        [
+            (request.question or "").strip().lower(),
+            (request.ticker or "").strip().upper(),
+            (request.reporting_period or "").strip().lower(),
+            (request.output_format or "markdown").strip().lower(),
+        ]
+    )
+    req_fingerprint = hashlib.sha256(dedup_raw.encode("utf-8")).hexdigest()[:16]
+
+    with _active_report_requests_lock:
+        if req_fingerprint in _active_report_requests:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An identical research report generation request is already in progress. Please wait for completion.",
+            )
+        _active_report_requests.add(req_fingerprint)
+
     try:
         engine = get_orchestration_engine()
         return engine.run_report(request)
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
     except Exception as exc:
         logger.error(
             "Error generating financial research report: %s", exc, exc_info=True
         )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Report generation failed: {exc}",
+            detail="Report generation failed due to an internal error.",
         ) from exc
+    finally:
+        with _active_report_requests_lock:
+            _active_report_requests.discard(req_fingerprint)
 
 
 @router.get(
@@ -2010,15 +2389,28 @@ def get_report_verification(report_id: str) -> dict[str, Any]:
             detail=f"Financial research report '{report_id}' not found.",
         )
 
-    verification_run = _db.get_verification_run(report_id)
+    verification_run = (
+        _db.get_verification_run(report_id)
+        or _db.get_latest_verification_for_answer(report_id)
+    )
+    rep_v_status = str(report.get("verification_status", "UNVERIFIED"))
+    v_status_str = rep_v_status.strip().lower()
+    is_valid_flag = v_status_str not in ("rejected", "contradicted", "unverified")
+
     if verification_run:
-        return verification_run
+        res_dict = dict(verification_run)
+        if rep_v_status and rep_v_status != "UNVERIFIED":
+            res_dict["overall_status"] = rep_v_status
+        res_dict.setdefault("verification_status", rep_v_status)
+        res_dict.setdefault("is_valid", is_valid_flag)
+        return res_dict
 
     return {
         "report_id": report_id,
-        "verification_status": report.get("verification_status", "UNVERIFIED"),
+        "overall_status": rep_v_status,
+        "verification_status": rep_v_status,
         "status": report.get("status", "completed"),
-        "is_valid": report.get("verification_status") != "REJECTED",
+        "is_valid": is_valid_flag,
     }
 
 
@@ -2070,12 +2462,14 @@ def run_evaluation(request: EvaluationRunRequest) -> dict[str, Any]:
             retrieval_mode=request.retrieval_mode or "hybrid",
             save_to_db=request.save_results,
         )
+    except (DatabaseLockError, DatabaseCorruptionError):
+        raise
     except Exception as exc:
-        logger.error("Evaluation run failed: %s", exc)
+        logger.error("Evaluation run failed: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Evaluation execution failed: {str(exc)}",
-        )
+            detail="Evaluation execution failed due to an internal error.",
+        ) from exc
 
     if not runs:
         raise HTTPException(

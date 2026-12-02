@@ -42,7 +42,8 @@ class IndexingService:
         self.vector_store = vector_store or get_vector_store(
             backend=self.settings.EMBEDDING_BACKEND,
             dimension=self.embedding_service.get_embedding_dimension(),
-            index_dir=self.settings.EMBEDDING_INDEX_DIR,
+            index_dir=self.settings.resolve_path(self.settings.EMBEDDING_INDEX_DIR),
+            model_name=self.embedding_service.model_name,
         )
 
     def _sanitize_model_tag(self, model_name: str) -> str:
@@ -126,6 +127,7 @@ class IndexingService:
             input_hash = TextPreprocessor.compute_text_hash(prepared_text)
 
             existing = self.doc_storage.get_chunk_embedding(chunk_id, active_model)
+            in_vector_store = chunk_id in getattr(self.vector_store, "_id_to_idx", {})
 
             if not existing:
                 to_index_chunks.append((chunk, prepared_text, raw_hash, input_hash))
@@ -136,7 +138,7 @@ class IndexingService:
             ):
                 to_index_chunks.append((chunk, prepared_text, raw_hash, input_hash))
                 updated_count += 1
-            elif existing.get("index_status") != "indexed":
+            elif existing.get("index_status") != "indexed" or not in_vector_store:
                 to_index_chunks.append((chunk, prepared_text, raw_hash, input_hash))
                 new_count += 1
             else:
@@ -285,12 +287,13 @@ class IndexingService:
         if ticker:
             return self.index_company_chunks(ticker=ticker, force_reindex=True)
 
-        # Full index rebuild
+        # Full index rebuild from authoritative document_chunks table
         self.vector_store.clear()
-        all_embeddings = self.doc_storage.get_all_chunk_embeddings(
-            model_name=self.embedding_service.model_name
-        )
-        unique_tickers = sorted({r["ticker"] for r in all_embeddings})
+        with self.doc_storage.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT ticker FROM document_chunks ORDER BY ticker;"
+            ).fetchall()
+            unique_tickers = [r["ticker"] for r in rows]
 
         total_discovered = 0
         total_newly_indexed = 0
@@ -302,6 +305,9 @@ class IndexingService:
             total_discovered += res.total_discovered
             total_newly_indexed += res.newly_indexed + res.updated_indexed
             total_failed += res.failed
+
+        if not unique_tickers:
+            self.vector_store.save()
 
         duration = time.perf_counter() - start_time
         return IndexingSummary(
@@ -316,6 +322,12 @@ class IndexingService:
             embedding_dimension=self.embedding_service.get_embedding_dimension(),
             duration_seconds=round(duration, 4),
             message=f"Global index rebuild completed across {len(unique_tickers)} companies.",
+        )
+
+    def validate_index_integrity(self) -> dict[str, object]:
+        """Validate persisted vector store integrity against configured embedding settings."""
+        return self.vector_store.validate_index_integrity(
+            expected_model_name=self.embedding_service.model_name
         )
 
     def get_indexing_status(self, ticker: str) -> EmbeddingStatusResponse:

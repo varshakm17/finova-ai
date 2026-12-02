@@ -45,16 +45,18 @@ class OllamaProvider(LLMProvider):
         return self.active_model
 
     def health_check(self) -> bool:
-        """Verify that Ollama daemon is running and reachable."""
+        """Verify that Ollama daemon is running and reachable without redundant timeout retries."""
         try:
-            resp = self._client.get(f"{self.base_url}/api/version", timeout=2.5)
+            resp = self._client.get(f"{self.base_url}/api/version", timeout=0.8)
             if resp.status_code == 200:
                 return True
+        except (httpx.ConnectError, httpx.TimeoutException):
+            return False
         except Exception:
             pass
 
         try:
-            resp = self._client.get(f"{self.base_url}/api/tags", timeout=2.5)
+            resp = self._client.get(f"{self.base_url}/api/tags", timeout=0.8)
             return resp.status_code == 200
         except Exception:
             return False

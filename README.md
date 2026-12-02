@@ -121,16 +121,21 @@ pip install -r requirements-dev.txt
 copy .env.example .env
 ```
 
-### 2. Launch Local Servers
+### 2. Initialize Database & Launch Local Servers
 ```powershell
+# Initialize local SQLite database
+.\.venv\Scripts\python.exe -c "from backend.data.storage import init_db; init_db()"
+
 # Terminal 1: Start FastAPI Backend
-uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 
 # Terminal 2: Start Streamlit Frontend
-streamlit run frontend/app.py --server.port 8501
+.\.venv\Scripts\streamlit.exe run frontend/app.py --server.port 8501
 ```
 - **Streamlit Web UI:** [http://localhost:8501](http://localhost:8501)
 - **FastAPI Documentation:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+- **Liveness / Readiness Probes:** [http://127.0.0.1:8000/api/v1/health/live](http://127.0.0.1:8000/api/v1/health/live) · [http://127.0.0.1:8000/api/v1/health/ready](http://127.0.0.1:8000/api/v1/health/ready)
+- **Deployment Diagnostics:** [http://127.0.0.1:8000/api/v1/diagnostics](http://127.0.0.1:8000/api/v1/diagnostics)
 - **Subsystem Health Check:** [http://127.0.0.1:8000/api/v1/health](http://127.0.0.1:8000/api/v1/health)
 
 ### 3. Docker Deployment

@@ -96,26 +96,42 @@ Finova AI implements request-body size enforcement at the ASGI level via `backen
    # Edit .env and supply your genuine SEC_USER_AGENT
    ```
 
-5. **Initialize Database:**
+5. **Initialize Database & Verify Indexes (Non-Destructive):**
    ```powershell
-   python -c "from backend.data.storage import init_db; init_db()"
+   .\.venv\Scripts\python.exe -c "from backend.data.storage import init_db; db = init_db(); print(db.check_integrity())"
    ```
 
-6. **Start Backend API:**
+6. **Validate Configuration & Local Runtime Readiness:**
    ```powershell
-   uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+   .\.venv\Scripts\python.exe -c "from config.settings import validate_startup_configuration; print(validate_startup_configuration())"
+   .\.venv\Scripts\python.exe evaluation/deployment_smoke_tests.py --mode local
    ```
 
-7. **Start Frontend Assistant (in separate terminal):**
+7. **Start Backend API:**
+   ```powershell
+   .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+   ```
+   *(In production mode, set `APP_ENV=production` and `DEBUG=False`, and omit `--reload`.)*
+
+8. **Start Frontend Assistant (in separate terminal):**
    ```powershell
    .\.venv\Scripts\Activate.ps1
    streamlit run frontend/app.py --server.port 8501
    ```
 
-8. **Verify System Health:**
+9. **Verify System Health & Diagnostics:**
+   - Process Liveness: [http://127.0.0.1:8000/api/v1/health/live](http://127.0.0.1:8000/api/v1/health/live)
+   - Workload Readiness: [http://127.0.0.1:8000/api/v1/health/ready](http://127.0.0.1:8000/api/v1/health/ready)
+   - Safe Diagnostics: [http://127.0.0.1:8000/api/v1/diagnostics](http://127.0.0.1:8000/api/v1/diagnostics)
+   - Subsystem Health: [http://127.0.0.1:8000/api/v1/health](http://127.0.0.1:8000/api/v1/health)
    - Backend Docs: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
-   - Health Endpoint: [http://127.0.0.1:8000/api/v1/health](http://127.0.0.1:8000/api/v1/health)
    - Frontend UI: [http://localhost:8501](http://localhost:8501)
+
+10. **Run Offline Test Suites:**
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest tests/test_storage_and_index_lifecycle.py tests/test_session19_operational_readiness.py -v
+   .\.venv\Scripts\python.exe -m pytest tests -q
+   ```
 
 ---
 
@@ -341,12 +357,17 @@ Both `Dockerfile.backend` and `Dockerfile.frontend` enforce unprivileged executi
 - **No Secret Baking:** Build context excludes `.env`, `*.db`, `*.sqlite*`, and credentials via `.dockerignore`.
 - **Unprivileged Ports:** Exposed ports 8000 and 8501 are non-privileged (> 1024).
 
-### 5.9 SQLite Persistence & Volume Management
+### 5.9 SQLite, Vector Index & Log Persistence (Volume Management)
 
-- **Named Volume Topology:** `finova_data` volume is mounted to container path `/app/data/`.
-- **Database Connection String:** `DATABASE_URL=sqlite:////app/data/finova.db`.
-- **Write-Ahead Logging:** `DATABASE_WAL_MODE=true` ensures database integrity and concurrent access across processes.
-- **Restart Survival:** Stopping and restarting containers (`docker compose restart` or `docker compose down` followed by `docker compose up -d`) preserves all SQLite data, cached filings, and analytical runs in `finova_data`.
+- **Named Volume Topology (`docker-compose.yml`):**
+  - `finova_data` -> `/app/data` (SQLite WAL database `sqlite:////app/data/finova.db`)
+  - `finova_filings` -> `/app/datasets/filings` (cached statutory SEC filing HTML files)
+  - `finova_indexes` -> `/app/datasets/indexes` (dense FAISS/NumPy vectors, `index_meta.json`, and sparse BM25 corpus under `/app/datasets/indexes/bm25`)
+  - `finova_logs` -> `/app/logs` (rotating application logs)
+- **Single-Writer SQLite Discipline:** Do not run multiple backend containers writing to the same SQLite volume simultaneously.
+- **Write-Ahead Logging:** `DATABASE_WAL_MODE=True` ensures concurrent read/write safety within the single backend container.
+- **Graceful Shutdown & Restart Survival:** `stop_grace_period: 15s` and `docker compose down` (without `-v`) preserve all SQLite data, filings, and indexes across restarts.
+- **Container Readiness Healthcheck:** Backend runs `curl -f http://localhost:8000/api/v1/health/ready`, failing closed (`503`) if configuration, database schema/integrity, or vector/BM25 indexes are corrupt/incompatible.
 
 ### 5.10 Known Limitations & Operational Constraints
 
@@ -404,12 +425,49 @@ python evaluation/deployment_smoke_tests.py --mode all --json
 
 ---
 
-## 7. Safe Diagnostics & SQLite Persistence
+## 7. Operational Guide: Health, Diagnostics, Recovery & Backup
 
-- **Zero DB Pollution:** Deployment diagnostics execute against isolated temporary SQLite instances (`finova_diag_db_*`), guaranteeing that the user's actual `finova.db` database is never altered, touched, or populated with test artifacts.
-- **Write-Ahead Logging (WAL):** Enabled via `PRAGMA journal_mode = WAL;`. Readers never block writers, and writers never block readers.
-- **Busy Timeout:** Configured to 30,000 ms (`PRAGMA busy_timeout = 30000;`) to prevent lock collisions during concurrent queries.
-- **Transaction Rollback:** All operations execute within atomic transaction rollback handlers.
+### 7.1 Health-Check Endpoints & Readiness Interpretation
+
+| Endpoint | Purpose | HTTP Codes | Failure Meaning |
+|---|---|---|---|
+| `GET /health` & `GET /api/v1/health/live` | **Liveness:** Confirms FastAPI process is running. | `200` | Process hung or crashed. |
+| `GET /api/v1/health/ready` | **Readiness:** Validates config, writable dirs, SQLite schema & `PRAGMA quick_check`, and dense/BM25 index integrity. | `200` (`READY` / `READY_DEGRADED`), `503` (`NOT_READY`) | Mandatory dependency invalid/corrupt; do not route workload. |
+| `GET /api/v1/health` | **Subsystem Overview:** Detailed subsystem summary + masked config (backward-compatible). | `200` | Check `overall_status` (`Healthy`, `Degraded`, `Unavailable`). |
+| `GET /api/v1/diagnostics` | **Safe Deployment Diagnostics:** App version, Git commit, Python/dependency versions, config audit, DB/index integrity, embedding & LLM probe, frontend URL/CORS. Zero secrets/env dumps. | `200` | Inspect failing subsystem object (`database`, `vector_index`, `llm_provider`). |
+
+> [!NOTE]
+> Missing optional dependencies (`OLLAMA_BASE_URL` offline or `SEC_USER_AGENT` unset) report `READY_DEGRADED` (`200`) rather than failing startup, because deterministic calculations, verification, offline tests, and mock-provider workflows remain fully operational.
+
+### 7.2 Safe Diagnostics Commands
+
+```powershell
+# Inspect liveness, readiness, and full secret-free diagnostics
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/health/live
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/health/ready
+Invoke-RestMethod http://127.0.0.1:8000/api/v1/diagnostics
+
+# Run non-destructive local smoke tests (never modifies user finova.db)
+.\.venv\Scripts\python.exe evaluation/deployment_smoke_tests.py --mode local
+```
+
+- **Zero DB Pollution:** Deployment smoke diagnostics execute against isolated temporary SQLite instances (`finova_diag_db_*`), guaranteeing that the user's actual `finova.db` database is never altered.
+- **SQLite Resilience:** `DATABASE_WAL_MODE=True` (`PRAGMA journal_mode = WAL;`), `DATABASE_BUSY_TIMEOUT_MS=30000`, bounded lock-retry, and atomic transaction rollbacks protect against partial writes.
+
+### 7.3 Backup, Restore & Explicit Destructive Operations
+
+Finova AI **never** deletes existing SQLite databases or vector indexes automatically on startup.
+
+- **Backup (Local):** Stop the backend server first, then copy `finova.db` (and `finova.db-wal` / `finova.db-shm` if present) plus `datasets/indexes/` to a backup folder.
+- **Restore (Local):** Stop the backend server, restore `finova.db` and `datasets/indexes/`, then verify integrity with `db.check_integrity()` and `/api/v1/health/ready`.
+- **Safe Explicit Index Rebuild (Non-Destructive to Reports/DB):**
+  If `vectors.npy` / `index_meta.json` or `bm25_*` files are corrupt or incompatible with a new `EMBEDDING_MODEL_NAME`, rebuild strictly from stored `document_chunks`:
+  ```powershell
+  .\.venv\Scripts\python.exe -c "from backend.retrieval.indexing_service import IndexingService; from backend.retrieval.bm25_indexing_service import BM25IndexingService; print(IndexingService().rebuild_index()); print(BM25IndexingService().rebuild_all_indexes())"
+  ```
+- **Destructive Operations (Require Explicit User Action):**
+  - `IndexingService().rebuild_index()` / `BM25IndexingService().rebuild_all_indexes()` overwrites existing vector/BM25 index files on disk (`datasets/indexes/`).
+  - `docker compose down -v` **permanently deletes** named Docker volumes (`finova_data`, `finova_filings`, `finova_indexes`, `finova_logs`). Always use `docker compose down` (without `-v`) for routine shutdowns.
 
 ---
 
@@ -500,4 +558,42 @@ The URL resolver (`frontend/backend_client.py`) provides robust resolution:
 
 ### 11. Persistent Volume Permission Issues (Non-Root UID 1000)
 - **Cause:** Host bind mounts or named volumes created with root ownership prevent the container's unprivileged user (`appuser`, UID 1000) from writing to `/app/data`.
-- **Resolution:** The Dockerfile automatically pre-creates `/app/data` and assigns ownership to `appuser:appuser`. Use the named Docker volume `finova_data` defined in `docker-compose.yml` rather than arbitrary host folder bind-mounts to guarantee proper permission mapping.
+- **Resolution:** The Dockerfile automatically pre-creates `/app/data`, `/app/datasets/indexes`, `/app/datasets/filings`, and `/app/logs` and assigns ownership to `appuser:appuser`. Use the named Docker volumes (`finova_data`, `finova_indexes`, `finova_filings`, `finova_logs`) defined in `docker-compose.yml` rather than arbitrary host folder bind-mounts.
+
+### 12. Backend Startup Aborted (`StartupConfigurationError`)
+- **Cause:** Required configuration is missing/malformed (e.g. blank `DATABASE_URL`, invalid `PORT`, invalid `LOG_LEVEL`), runtime directory is not writable, or `APP_ENV=production` is paired with `DEBUG=True` or wildcard `*` CORS with `CORS_ALLOW_CREDENTIALS=True`.
+- **Resolution:** Check `.env` against `.env.example`, set `DEBUG=False` in production, and verify directory write permissions.
+
+### 13. Database Corruption or Schema Mismatch
+- **Cause:** `PRAGMA quick_check` failed or required tables are missing in `finova.db`. Startup fails closed without deleting your file.
+- **Resolution:** Back up `finova.db`, inspect with `sqlite3 finova.db "PRAGMA integrity_check;"`, or restore from your latest backup. Run `init_db()` to apply missing schema migrations safely on healthy files.
+
+### 14. Missing, Corrupt, or Incompatible Vector / BM25 Indexes
+- **Cause:** Interrupted write, edited `EMBEDDING_MODEL_NAME` / `EMBEDDING_DIMENSION`, or `BM25_TOKENIZER_VERSION` mismatch. Startup logs the issue and `/api/v1/health/ready` returns `503 NOT_READY` while preserving existing files.
+- **Resolution:** Run an explicit rebuild from SQLite `document_chunks` (`IndexingService().rebuild_index()` and `BM25IndexingService().rebuild_all_indexes()`).
+
+### 15. Embedding Model Loading Failures
+- **Cause:** Offline execution without locally cached HuggingFace model (`sentence-transformers/all-MiniLM-L6-v2`) or missing `sentence-transformers` package.
+- **Resolution:** Verify `.venv` dependencies (`pip install -r requirements.lock`) and pre-download the model once while online so local cache loads offline on CPU.
+
+### 16. Local Ollama Unavailable
+- **Cause:** Ollama daemon is not running at `OLLAMA_BASE_URL` (`http://127.0.0.1:11434` locally or `http://host.docker.internal:11434` in Docker), or target model (`qwen2.5:3b`) is not pulled.
+- **Resolution:** Start `ollama serve` and run `ollama pull qwen2.5:3b`. Note that offline deterministic research workflows, verification, and `LLM_PROVIDER=mock` continue working without Ollama.
+
+### 17. Frontend-Backend Connection Errors & Timeouts
+- **Cause:** Backend server is stopped, `BACKEND_API_URL` points to an unreachable host/port, or a long-running report exceeds timeout.
+- **Resolution:** Confirm backend readiness at `/api/v1/health/ready`, ensure `BACKEND_API_URL` matches `HOST`/`PORT`, and verify Historical Research Briefs after long runs.
+
+---
+
+## 10. Measured CPU-Only Resource & Startup Baseline (Windows 11, 16 GB RAM)
+
+Measured locally on Python 3.11.9 (CPU-only, Windows 11):
+- **FastAPI Backend Lifespan Validation (existing DB, 26 tables, 226 FAISS vectors, 227 BM25 chunks):** `~259–287 ms` (`~34–41 ms` on empty/500-chunk temp runtime)
+- **Full Python Module Import + App Creation:** `~2.06 s`
+- **Fresh SQLite `init_db()`:** `~40.9 ms`
+- **Vector Index Load (500 x 384-d NumPy) / BM25 Load (500 chunks):** `~34.6 ms` / `~70.6 ms`
+- **Liveness (`GET /api/v1/health/live`):** `~37.8 ms`
+- **Readiness (`GET /api/v1/health/ready`) / Diagnostics (`GET /api/v1/diagnostics`):** `~0.88 s` / `~0.99 s` (with fast `0.8s` non-blocking Ollama probe when Ollama is offline)
+- **Backend Process Memory Footprint (after startup + readiness):** `~159.9 MB` RSS (`~166.6 MB` peak working set) — well within 16 GB laptop and 4–6 GB WSL2 limits.
+- **Single-Copy Lazy Model Loading:** Embedding and Cross-Encoder models initialize lazily on first inference call (`EmbeddingService` / `CrossEncoderReranker`), preventing startup memory spikes.

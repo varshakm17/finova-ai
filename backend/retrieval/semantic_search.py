@@ -33,7 +33,8 @@ class SemanticSearchService:
         self.vector_store = vector_store or get_vector_store(
             backend=self.settings.EMBEDDING_BACKEND,
             dimension=self.embedding_service.get_embedding_dimension(),
-            index_dir=self.settings.EMBEDDING_INDEX_DIR,
+            index_dir=self.settings.resolve_path(self.settings.EMBEDDING_INDEX_DIR),
+            model_name=self.embedding_service.model_name,
         )
 
     def search(

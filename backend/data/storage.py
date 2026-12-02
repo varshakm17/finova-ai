@@ -6,6 +6,7 @@ upsert transactions, and querying for companies, filings, and financial metrics.
 
 import json
 import sqlite3
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -18,6 +19,39 @@ from backend.utils.logger import get_logger
 from config.settings import BASE_DIR, Settings, get_settings
 
 logger = get_logger("storage")
+
+SCHEMA_VERSION = 1
+
+REQUIRED_CORE_TABLES = (
+    "companies",
+    "filings",
+    "financial_observations",
+    "financial_calculations",
+    "research_answers",
+    "verification_runs",
+    "answer_claims",
+    "claim_verification_results",
+    "verification_issues",
+    "agent_workflows",
+    "agent_execution_events",
+    "research_plans",
+    "financial_research_reports",
+    "report_sections",
+    "report_references",
+    "evaluation_runs",
+    "evaluation_case_results",
+    "evaluation_metrics",
+    "evaluation_issues",
+    "schema_migrations",
+)
+
+
+class DatabaseLockError(sqlite3.OperationalError):
+    """Raised when SQLite lock contention persists beyond configured busy timeout and retries."""
+
+
+class DatabaseCorruptionError(sqlite3.DatabaseError):
+    """Raised when SQLite reports database corruption or fails integrity checks."""
 
 
 def get_db_file_path(settings: Settings | None = None) -> str:
@@ -62,7 +96,7 @@ class Database:
 
     @contextmanager
     def connection(self) -> Generator[sqlite3.Connection, None, None]:
-        """Provide a contextual connection with foreign keys enabled, WAL mode, and busy timeout."""
+        """Provide a contextual connection with foreign keys enabled, WAL mode, lock retries, and busy timeout."""
         if self._memory_conn is not None:
             try:
                 yield self._memory_conn
@@ -72,18 +106,71 @@ class Database:
                 raise
         else:
             busy_timeout = getattr(self.settings, "DATABASE_BUSY_TIMEOUT_MS", 30000)
-            conn = sqlite3.connect(self.db_path, timeout=busy_timeout / 1000.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
-            if self.db_path != ":memory:" and getattr(
-                self.settings, "DATABASE_WAL_MODE", True
-            ):
-                conn.execute("PRAGMA journal_mode = WAL;")
-                conn.execute("PRAGMA synchronous = NORMAL;")
-                conn.execute(f"PRAGMA busy_timeout = {busy_timeout};")
+            max_retries = 3
+            conn: sqlite3.Connection | None = None
+            last_exc: Exception | None = None
+
+            for attempt in range(max_retries):
+                try:
+                    conn = sqlite3.connect(
+                        self.db_path,
+                        timeout=busy_timeout / 1000.0,
+                        check_same_thread=False,
+                    )
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA foreign_keys = ON;")
+                    conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout)};")
+                    if getattr(self.settings, "DATABASE_WAL_MODE", True):
+                        conn.execute("PRAGMA journal_mode = WAL;")
+                        conn.execute("PRAGMA synchronous = NORMAL;")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    last_exc = exc
+                    if "locked" in str(exc).lower() and attempt < max_retries - 1:
+                        time.sleep(0.05 * (2**attempt))
+                        continue
+                    logger.error(
+                        "SQLite operational/lock error connecting to %s: %s",
+                        self.db_path,
+                        exc,
+                    )
+                    if "locked" in str(exc).lower():
+                        raise DatabaseLockError(
+                            f"Database '{self.db_path}' is locked after {max_retries} attempts: {exc}"
+                        ) from exc
+                    raise
+                except sqlite3.DatabaseError as exc:
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    logger.error(
+                        "SQLite database error opening %s: %s", self.db_path, exc
+                    )
+                    raise DatabaseCorruptionError(
+                        f"Database '{self.db_path}' appears corrupted or unreadable: {exc}"
+                    ) from exc
+
+            if conn is None:
+                raise DatabaseLockError(
+                    f"Unable to acquire SQLite connection to '{self.db_path}': {last_exc}"
+                )
+
             try:
                 yield conn
                 conn.commit()
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                if "locked" in str(exc).lower():
+                    logger.error("SQLite transaction lock error on %s: %s", self.db_path, exc)
+                    raise DatabaseLockError(str(exc)) from exc
+                raise
+            except sqlite3.DatabaseError as exc:
+                conn.rollback()
+                logger.error("SQLite database error during transaction on %s: %s", self.db_path, exc)
+                raise DatabaseCorruptionError(str(exc)) from exc
             except Exception:
                 conn.rollback()
                 raise
@@ -783,7 +870,81 @@ class Database:
                 """
             )
 
+            # 20. Schema Migrations Tracking Table (Session 19)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+                """
+            )
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO schema_migrations (version, description, applied_at)
+                VALUES (?, ?, ?);
+                """,
+                (
+                    SCHEMA_VERSION,
+                    "Core Finova AI financial, verification, orchestration, and evaluation schema",
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+
         logger.info("Database initialized successfully at: %s", self.db_path)
+
+    def check_integrity(self) -> dict[str, Any]:
+        """Validate SQLite database connectivity, quick integrity check, and schema completeness.
+
+        Never mutates or deletes an existing database file on failure.
+        """
+        try:
+            with self.connection() as conn:
+                cur = conn.cursor()
+                quick_res = cur.execute("PRAGMA quick_check(1);").fetchone()
+                integrity_str = str(quick_res[0]) if quick_res else "unknown"
+                existing_tables = {
+                    row[0]
+                    for row in cur.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table';"
+                    ).fetchall()
+                }
+                missing_tables = [
+                    t for t in REQUIRED_CORE_TABLES if t not in existing_tables
+                ]
+                mig_row = None
+                if "schema_migrations" in existing_tables:
+                    mig_row = cur.execute(
+                        "SELECT MAX(version) FROM schema_migrations;"
+                    ).fetchone()
+                schema_version = int(mig_row[0]) if mig_row and mig_row[0] is not None else 0
+
+                is_ok = integrity_str.lower() == "ok" and len(missing_tables) == 0
+                return {
+                    "ok": is_ok,
+                    "integrity": integrity_str,
+                    "schema_compatible": len(missing_tables) == 0,
+                    "schema_version": schema_version,
+                    "tables_count": len(existing_tables),
+                    "missing_tables": missing_tables,
+                    "error": None
+                    if is_ok
+                    else (
+                        f"Integrity='{integrity_str}', missing_tables={missing_tables}"
+                    ),
+                }
+        except Exception as exc:
+            logger.error("Database integrity check failed for %s: %s", self.db_path, exc)
+            return {
+                "ok": False,
+                "integrity": "error",
+                "schema_compatible": False,
+                "schema_version": 0,
+                "tables_count": 0,
+                "missing_tables": list(REQUIRED_CORE_TABLES),
+                "error": str(exc),
+            }
 
     def save_company(self, company_data: dict[str, Any]) -> None:
         """Upsert company identity and metadata record."""
@@ -1781,7 +1942,13 @@ class Database:
         sections: list[dict[str, Any]] | None = None,
         references: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Persist a complete financial research report with sections and references."""
+        """Persist a complete financial research report with sections and references atomically."""
+        for required_key in ("report_id", "request_id", "company_name", "title"):
+            if not report_data.get(required_key):
+                raise ValueError(
+                    f"Cannot save research report: missing required field '{required_key}'."
+                )
+
         now_iso = datetime.now(UTC).isoformat()
         if sections is None:
             sections = report_data.get("sections")
@@ -2334,3 +2501,11 @@ class Database:
                 (run_id.strip(),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+
+def init_db(
+    db_path: str | None = None,
+    settings: Settings | None = None,
+) -> Database:
+    """Initialize SQLite schema and return a ready Database instance."""
+    return Database(db_path=db_path, settings=settings)
