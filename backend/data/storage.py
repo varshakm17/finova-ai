@@ -50,6 +50,10 @@ REQUIRED_CORE_TABLES = (
 )
 
 
+class DatabaseNotFoundError(FileNotFoundError):
+    """Raised when attempting read-only inspection on a nonexistent SQLite database file."""
+
+
 class DatabaseLockError(sqlite3.OperationalError):
     """Raised when SQLite lock contention persists beyond configured busy timeout and retries."""
 
@@ -60,6 +64,12 @@ class DatabaseCorruptionError(sqlite3.DatabaseError):
 
 class DatabaseSchemaCompatibilityError(DatabaseCorruptionError):
     """Raised when SQLite schema version or migration metadata is missing, unsupported, or invalid."""
+
+
+def _build_readonly_sqlite_uri(db_path: str | Path) -> str:
+    """Construct a properly escaped SQLite read-only URI for local file paths."""
+    resolved = Path(db_path).resolve()
+    return f"{resolved.as_uri()}?mode=ro"
 
 
 def get_db_file_path(settings: Settings | None = None) -> str:
@@ -193,6 +203,96 @@ class Database:
             finally:
                 conn.close()
 
+    @contextmanager
+    def read_only_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        """Provide a strictly read-only SQLite connection (URI mode=ro, no WAL pragma, no writes).
+
+        Never creates missing files, never alters journal mode, and enforces PRAGMA query_only=ON.
+        """
+        if self._memory_conn is not None:
+            self._memory_conn.execute("PRAGMA query_only = ON;")
+            try:
+                yield self._memory_conn
+            finally:
+                try:
+                    self._memory_conn.execute("PRAGMA query_only = OFF;")
+                except sqlite3.DatabaseError:
+                    pass
+            return
+
+        if self.db_path == ":memory:":
+            raise DatabaseNotFoundError("In-memory database connection is not initialized.")
+
+        db_file = Path(self.db_path)
+        if not db_file.exists():
+            raise DatabaseNotFoundError(
+                f"SQLite database file does not exist: '{db_file.name}'"
+            )
+
+        busy_timeout = getattr(self.settings, "DATABASE_BUSY_TIMEOUT_MS", 30000)
+        readonly_uri = _build_readonly_sqlite_uri(db_file)
+        max_retries = 3
+        conn: sqlite3.Connection | None = None
+        last_exc: Exception | None = None
+
+        for attempt in range(max_retries):
+            try:
+                conn = sqlite3.connect(
+                    readonly_uri,
+                    uri=True,
+                    timeout=busy_timeout / 1000.0,
+                    check_same_thread=False,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout)};")
+                conn.execute("PRAGMA query_only = ON;")
+                break
+            except sqlite3.OperationalError as exc:
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                last_exc = exc
+                msg = str(exc).lower()
+                if "unable to open" in msg or not db_file.exists():
+                    raise DatabaseNotFoundError(
+                        f"SQLite database file could not be opened: '{db_file.name}'"
+                    ) from exc
+                if "locked" in msg and attempt < max_retries - 1:
+                    time.sleep(0.05 * (2**attempt))
+                    continue
+                if "locked" in msg:
+                    raise DatabaseLockError(
+                        f"Database '{db_file.name}' is locked during read-only inspection after {max_retries} attempts: {exc}"
+                    ) from exc
+                raise DatabaseCorruptionError(
+                    f"Database '{db_file.name}' could not be inspected in read-only mode: {exc}"
+                ) from exc
+            except sqlite3.DatabaseError as exc:
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                raise DatabaseCorruptionError(
+                    f"Database '{db_file.name}' appears corrupted or unreadable: {exc}"
+                ) from exc
+
+        if conn is None:
+            raise DatabaseLockError(
+                f"Unable to acquire read-only SQLite connection to '{db_file.name}': {last_exc}"
+            )
+
+        try:
+            yield conn
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower():
+                raise DatabaseLockError(str(exc)) from exc
+            raise
+        except DatabaseSchemaCompatibilityError:
+            raise
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseCorruptionError(str(exc)) from exc
+        finally:
+            conn.close()
+
     @staticmethod
     def _inspect_schema_migrations(cur: sqlite3.Cursor) -> dict[str, Any]:
         """Inspect schema_migrations table strictly and read-only without mutating the database."""
@@ -294,12 +394,116 @@ class Database:
             ),
         }
 
+    def _inspect_existing_database_readonly(self) -> dict[str, Any]:
+        """Inspect an existing SQLite database using read_only_connection() without modifying disk state."""
+        db_label = ":memory:" if self.db_path == ":memory:" else Path(self.db_path).name
+        with self.read_only_connection() as conn:
+            cur = conn.cursor()
+            quick_res = cur.execute("PRAGMA quick_check(1);").fetchone()
+            integrity_str = str(quick_res[0]) if quick_res else "unknown"
+            integrity_ok = integrity_str.lower() == "ok"
+            if not integrity_ok:
+                return {
+                    "ok": False,
+                    "integrity": integrity_str,
+                    "schema_compatible": False,
+                    "schema_version": None,
+                    "supported_schema_version": SCHEMA_VERSION,
+                    "compatibility_status": "corrupt_database",
+                    "tables_count": 0,
+                    "missing_tables": list(REQUIRED_CORE_TABLES),
+                    "error": f"SQLite quick_check failed for '{db_label}': {integrity_str}",
+                    "_user_tables_count": 0,
+                    "_mig_audit": {
+                        "compatible": False,
+                        "schema_version": None,
+                        "status": "corrupt_database",
+                        "error": f"SQLite quick_check failed for '{db_label}': {integrity_str}",
+                    },
+                }
+
+            existing_tables = {
+                row[0]
+                for row in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table';"
+                ).fetchall()
+            }
+            user_tables = {t for t in existing_tables if not t.startswith("sqlite_")}
+            missing_tables = [
+                t for t in REQUIRED_CORE_TABLES if t not in existing_tables
+            ]
+            mig_audit = self._inspect_schema_migrations(cur)
+            schema_version = mig_audit["schema_version"]
+            tables_ok = len(missing_tables) == 0
+            version_ok = bool(mig_audit["compatible"])
+            is_ok = integrity_ok and tables_ok and version_ok
+
+            if not version_ok:
+                compat_status = mig_audit["status"]
+                err_msg = str(mig_audit["error"])
+            elif not tables_ok:
+                compat_status = "missing_required_tables"
+                err_msg = (
+                    f"Missing required core tables in '{db_label}': {missing_tables}"
+                )
+            else:
+                compat_status = "compatible"
+                err_msg = None
+
+            return {
+                "ok": is_ok,
+                "integrity": integrity_str,
+                "schema_compatible": version_ok and tables_ok,
+                "schema_version": schema_version,
+                "supported_schema_version": SCHEMA_VERSION,
+                "compatibility_status": compat_status,
+                "tables_count": len(existing_tables),
+                "missing_tables": missing_tables,
+                "error": err_msg,
+                "_user_tables_count": len(user_tables),
+                "_mig_audit": mig_audit,
+            }
+
+    def _run_readonly_preflight(self) -> None:
+        """Fail closed in read-only mode before opening any writable SQLite connection."""
+        if self._memory_conn is not None or self.db_path == ":memory:":
+            return
+        db_file = Path(self.db_path)
+        if not db_file.exists():
+            return
+
+        preflight = self._inspect_existing_database_readonly()
+        if str(preflight["integrity"]).lower() != "ok":
+            raise DatabaseCorruptionError(
+                preflight["error"] or f"SQLite integrity check failed for '{db_file.name}'"
+            )
+
+        if preflight["_user_tables_count"] == 0:
+            # Valid empty SQLite container (0 tables) can be initialized safely.
+            return
+
+        mig_audit = preflight["_mig_audit"]
+        if mig_audit["status"] == "migration_required" and mig_audit.get("migratable"):
+            return
+        if not mig_audit["compatible"]:
+            raise DatabaseSchemaCompatibilityError(
+                f"Refusing to initialize incompatible existing database: {mig_audit['error']}"
+            )
+        if preflight["missing_tables"]:
+            raise DatabaseSchemaCompatibilityError(
+                "Refusing to initialize existing database with missing required tables: "
+                + ", ".join(preflight["missing_tables"])
+            )
+
     def init_db(self) -> None:
         """Create necessary database tables and performance indexes if not present.
 
-        Refuses to overwrite, downgrade, or fabricate migration metadata on an
-        incompatible or corrupted existing database.
+        For existing on-disk databases, validates SQLite integrity, schema compatibility,
+        migration metadata, and required tables via read-only preflight before opening
+        any writable connection.
         """
+        self._run_readonly_preflight()
+
         with self.connection() as conn:
             cursor = conn.cursor()
 
@@ -319,6 +523,8 @@ class Database:
                         from_ver,
                         SCHEMA_VERSION,
                     )
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN")
                     SUPPORTED_MIGRATIONS[from_ver](conn)
                 elif not mig_audit["compatible"]:
                     raise DatabaseSchemaCompatibilityError(
@@ -1049,56 +1255,38 @@ class Database:
     def check_integrity(self) -> dict[str, Any]:
         """Validate SQLite database connectivity, quick integrity, table completeness, and schema version.
 
-        Strictly read-only: never mutates, upgrades, downgrades, or deletes an existing database file.
+        Strictly read-only: uses URI mode=ro (never opens writable, never sets WAL mode,
+        never creates missing files, and never mutates, upgrades, or deletes databases).
         """
         db_label = ":memory:" if self.db_path == ":memory:" else Path(self.db_path).name
         try:
-            with self.connection() as conn:
-                cur = conn.cursor()
-                quick_res = cur.execute("PRAGMA quick_check(1);").fetchone()
-                integrity_str = str(quick_res[0]) if quick_res else "unknown"
-                existing_tables = {
-                    row[0]
-                    for row in cur.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table';"
-                    ).fetchall()
-                }
-                missing_tables = [
-                    t for t in REQUIRED_CORE_TABLES if t not in existing_tables
-                ]
-                mig_audit = self._inspect_schema_migrations(cur)
-                schema_version = mig_audit["schema_version"]
-                tables_ok = len(missing_tables) == 0
-                integrity_ok = integrity_str.lower() == "ok"
-                version_ok = bool(mig_audit["compatible"])
-
-                is_ok = integrity_ok and tables_ok and version_ok
-                if not integrity_ok:
-                    compat_status = "corrupt_database"
-                    err_msg = f"SQLite quick_check failed for '{db_label}': {integrity_str}"
-                elif not version_ok:
-                    compat_status = mig_audit["status"]
-                    err_msg = str(mig_audit["error"])
-                elif not tables_ok:
-                    compat_status = "missing_required_tables"
-                    err_msg = (
-                        f"Missing required core tables in '{db_label}': {missing_tables}"
-                    )
-                else:
-                    compat_status = "compatible"
-                    err_msg = None
-
-                return {
-                    "ok": is_ok,
-                    "integrity": integrity_str,
-                    "schema_compatible": version_ok and tables_ok,
-                    "schema_version": schema_version,
-                    "supported_schema_version": SCHEMA_VERSION,
-                    "compatibility_status": compat_status,
-                    "tables_count": len(existing_tables),
-                    "missing_tables": missing_tables,
-                    "error": err_msg,
-                }
+            diag = self._inspect_existing_database_readonly()
+            return {k: v for k, v in diag.items() if not k.startswith("_")}
+        except DatabaseNotFoundError:
+            return {
+                "ok": False,
+                "integrity": "missing",
+                "schema_compatible": False,
+                "schema_version": None,
+                "supported_schema_version": SCHEMA_VERSION,
+                "compatibility_status": "missing_database",
+                "tables_count": 0,
+                "missing_tables": list(REQUIRED_CORE_TABLES),
+                "error": f"Database file '{db_label}' does not exist.",
+            }
+        except DatabaseLockError as exc:
+            logger.error("Database integrity check locked for %s: %s", db_label, exc)
+            return {
+                "ok": False,
+                "integrity": "locked",
+                "schema_compatible": False,
+                "schema_version": None,
+                "supported_schema_version": SCHEMA_VERSION,
+                "compatibility_status": "locked",
+                "tables_count": 0,
+                "missing_tables": list(REQUIRED_CORE_TABLES),
+                "error": f"Database '{db_label}' is locked during read-only inspection.",
+            }
         except Exception as exc:
             logger.error("Database integrity check failed for %s: %s", db_label, exc)
             return {
