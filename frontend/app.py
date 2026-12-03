@@ -319,8 +319,11 @@ def main() -> None:
                 with d_c1:
                     db_info = subsys.get("database", {})
                     st.markdown("**💾 Database (SQLite)**")
+                    schema_ver = db_info.get("schema_version")
+                    compat = db_info.get("compatibility_status", "unknown")
+                    schema_txt = f"v{schema_ver}" if schema_ver is not None else "none"
                     st.caption(
-                        f"Status: `{db_info.get('status', 'Unknown')}` | Tables: {db_info.get('tables_count', 0)}"
+                        f"Status: `{db_info.get('status', 'Unknown')}` | Tables: {db_info.get('tables_count', 0)} | Schema: `{schema_txt}` (`{compat}`)"
                     )
                     st.caption(
                         f"Chunks: {db_info.get('document_chunks_count', 0)} | Calculations: {db_info.get('financial_calculations_count', 0)}"

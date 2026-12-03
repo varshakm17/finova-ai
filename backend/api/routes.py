@@ -37,7 +37,12 @@ from backend.data.sec_client import (
     SECNotFoundError,
     SECRateLimitError,
 )
-from backend.data.storage import Database, DatabaseCorruptionError, DatabaseLockError
+from backend.data.storage import (
+    Database,
+    DatabaseCorruptionError,
+    DatabaseLockError,
+    get_db_file_path,
+)
 from backend.evaluation.evidence_report import EvidenceReportGenerator
 from backend.evaluation.evidence_validator import EvidenceQualityValidator
 from backend.evaluation.retrieval_comparison import RetrievalComparator
@@ -265,12 +270,20 @@ def _evaluate_system_diagnostics(request: Request | None = None) -> dict[str, An
     # 2. Database connectivity & integrity
     db_diag: dict[str, Any]
     try:
-        integrity = _db.check_integrity()
+        default_db_path = get_db_file_path(_settings)
+        configured_db_path = get_db_file_path(settings)
+        diag_db = (
+            Database(settings=settings, initialize_schema=False)
+            if getattr(_db, "db_path", None) == default_db_path
+            and configured_db_path != default_db_path
+            else _db
+        )
+        integrity = diag_db.check_integrity()
         chunk_count = 0
         calc_count = 0
         report_count = 0
         if integrity["ok"]:
-            with _db.connection() as conn:
+            with diag_db.read_only_connection() as conn:
                 cur = conn.cursor()
                 try:
                     chunk_count = cur.execute(

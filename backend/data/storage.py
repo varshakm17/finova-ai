@@ -175,6 +175,11 @@ class Database:
                     raise DatabaseCorruptionError(
                         f"Database '{self.db_path}' appears corrupted or unreadable: {exc}"
                     ) from exc
+                except Exception:
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    raise
 
             if conn is None:
                 raise DatabaseLockError(
@@ -228,6 +233,10 @@ class Database:
             raise DatabaseNotFoundError(
                 f"SQLite database file does not exist: '{db_file.name}'"
             )
+        if db_file.is_dir():
+            raise DatabaseCorruptionError(
+                f"SQLite database path points to a directory: '{db_file.name}'"
+            )
 
         busy_timeout = getattr(self.settings, "DATABASE_BUSY_TIMEOUT_MS", 30000)
         readonly_uri = _build_readonly_sqlite_uri(db_file)
@@ -274,6 +283,11 @@ class Database:
                 raise DatabaseCorruptionError(
                     f"Database '{db_file.name}' appears corrupted or unreadable: {exc}"
                 ) from exc
+            except Exception:
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                raise
 
         if conn is None:
             raise DatabaseLockError(
@@ -1249,6 +1263,24 @@ class Database:
                     datetime.now(UTC).isoformat(),
                 ),
             )
+
+            post_tables = {
+                row[0]
+                for row in cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table';"
+                ).fetchall()
+            }
+            post_missing = [t for t in REQUIRED_CORE_TABLES if t not in post_tables]
+            if post_missing:
+                raise DatabaseSchemaCompatibilityError(
+                    "Database initialization did not produce required core tables: "
+                    + ", ".join(post_missing)
+                )
+            post_mig = self._inspect_schema_migrations(cursor)
+            if not post_mig["compatible"]:
+                raise DatabaseSchemaCompatibilityError(
+                    f"Database schema compatibility post-check failed: {post_mig['error']}"
+                )
 
         logger.info("Database initialized successfully at: %s", self.db_path)
 

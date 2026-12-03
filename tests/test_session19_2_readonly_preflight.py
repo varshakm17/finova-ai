@@ -315,3 +315,45 @@ def test_supported_migration_rolls_back_atomically_on_failure(
             ).fetchall()
         }
         assert "temp_mig_artifact" not in tables
+
+
+def test_directory_path_and_buggy_migration_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dir_as_db = tmp_path / "db_is_dir"
+    dir_as_db.mkdir()
+    with pytest.raises(DatabaseCorruptionError, match="points to a directory"):
+        Database(str(dir_as_db), initialize_schema=True)
+
+    # A migration that leaves schema_migrations in an incompatible future state must roll back atomically
+    db_path = tmp_path / "buggy_mig.db"
+    _create_populated_db(tmp_path, db_path, wal_mode=False)
+
+    def _buggy_migration(conn: sqlite3.Connection) -> None:
+        conn.execute("CREATE TABLE partial_bug_tbl (id INT)")
+        conn.execute(
+            "INSERT INTO schema_migrations (version, description, applied_at) VALUES (99, 'bad', '2026-12-03T00:00:00Z')"
+        )
+
+    monkeypatch.setattr(storage_mod, "SCHEMA_VERSION", 2)
+    monkeypatch.setattr(storage_mod, "SUPPORTED_SCHEMA_VERSIONS", frozenset({2}))
+    monkeypatch.setattr(storage_mod, "SUPPORTED_MIGRATIONS", {1: _buggy_migration})
+
+    with pytest.raises(DatabaseSchemaCompatibilityError, match="post-check failed"):
+        Database(str(db_path), initialize_schema=True)
+
+    monkeypatch.setattr(storage_mod, "SCHEMA_VERSION", 1)
+    monkeypatch.setattr(storage_mod, "SUPPORTED_SCHEMA_VERSIONS", frozenset({1}))
+    monkeypatch.setattr(storage_mod, "SUPPORTED_MIGRATIONS", {})
+
+    verify_db = Database(str(db_path), initialize_schema=False)
+    report = verify_db.check_integrity()
+    assert report["ok"] is True
+    assert report["schema_version"] == 1
+    with verify_db.read_only_connection() as conn:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "partial_bug_tbl" not in tables
+

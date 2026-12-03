@@ -322,28 +322,17 @@ The taxonomy above reconciles previous documentation references that described 1
 - **16 Emitted Results:** In a complete end-to-end acceptance run, the runner outputs exactly 16 discrete result items.
 - **15 Mandatory Gates vs 1 Informational:** Exactly 15 gates are classified as `is_mandatory=True`. Only `docker_resource_usage` is classified as `is_mandatory=False` (observability telemetry).
 
-### 5.7 Actual Acceptance Results (Session 17 & 17.1 Verification)
+### 5.7 Historical Baseline vs. Current Acceptance Verification
 
-An authentic live deployment acceptance run was executed on the Windows 11 host workstation:
+Earlier baselines in Session 17/17.1 established initial Docker compose and host integration metrics on Windows 11. In the current operational-readiness baseline, run these reproducible checks directly:
 
-- **Host Environment:** Windows 11 Home (build 26200 / NT 10.0.26200.0), 16 GB Physical RAM, CPU-only laptop.
-- **Docker Engine State:** Docker Desktop 29.9.3 active, running on `desktop-linux` context.
-- **Docker Compose:** Version 5.7.0.
-- **WSL Status:** WSL 2 Linux container engine with Ubuntu distribution active (`Kernel 6.6.87.2-microsoft-standard-WSL2`).
-- **Live Acceptance Gates:** All 16 reported acceptance checks **PASSED** (15 mandatory deployment gates + 1 informational telemetry check; Exit code `0`).
-- **Health Probes:**
-  - Backend: `http://127.0.0.1:18000/api/v1/health` responded HTTP 200 OK (`healthy`, 25 DB tables, masked SEC contact `v***@g***.com`).
-  - Frontend: `http://127.0.0.1:18501/_stcore/health` responded HTTP 200 OK (`body: ok`).
-- **Non-Root Execution:** Confirmed UID 1000 (`appuser`) for both backend and frontend containers (zero UID 0 processes).
-- **Internal Networking:** Frontend successfully resolved `http://backend:8000/api/v1/health` across internal Docker network (`CONNECTIVITY_OK`).
-- **Data Persistence:** SQLite marker `ID 9999 -> 'acc_persist_f25081725462'` verified after backend container restart.
-- **Resource Footprint:** Backend ~89.5 MB RAM (1.15%), Frontend ~55.7 MB RAM (0.71%) of 7.622 GiB WSL2 allocation; CPU idle < 1.0%.
-- **Project Teardown:** Scoped acceptance containers and volumes removed cleanly via `docker compose down -v` with zero residual artifacts.
-- **Automated Test Suites:**
-  - Offline Pytest Suite: 516 passed, 12 skipped, 0 failed.
-  - Targeted Docker Acceptance Suite: 53 passed, 0 failed.
-  - Targeted Runtime Configuration Suite: 10 passed, 0 failed.
-- **Overall Deployment Status:** **`VERIFIED` (PASS)** (Process exit code: `0`).
+- **Offline Unit & Operational Suite:** `.\.venv\Scripts\python.exe -m pytest tests -q -rs` (live SEC EDGAR tests in `tests/integration/test_live_sec_pipeline.py` remain skipped unless `--run-live-sec` is supplied)
+- **Focused Schema, Read-Only Preflight & Lifecycle Suites:**
+  - `.\.venv\Scripts\python.exe -m pytest tests/test_session19_2_readonly_preflight.py tests/test_session19_1_cleanup.py tests/test_storage_and_index_lifecycle.py tests/test_session19_operational_readiness.py -v`
+- **Static, Local & Docker Acceptance:**
+  - `.\.venv\Scripts\python.exe evaluation/deployment_smoke_tests.py --mode static` (`10` checks)
+  - `.\.venv\Scripts\python.exe evaluation/deployment_smoke_tests.py --mode local` (`8` checks; expects running backend on configured `HOST:PORT` for `backend_http_health`)
+  - `.\.venv\Scripts\python.exe evaluation/deployment_smoke_tests.py --mode docker` (`16` checks across `12` stages; reports `NOT_VERIFIED` if Docker daemon is absent)
 
 > [!NOTE]
 > In environments without Docker CLI or a running Docker daemon, live Docker acceptance checks report `SKIPPED` with overall state `NOT_VERIFIED` (exit code 2). This prevents false deployment certifications. In offline test environments, the frontend-to-backend probe script is independently compiled and executed against simulated responses and standalone HTTP subprocesses in `tests/test_docker_acceptance.py`. Live internal Docker network verification occurs exclusively when the container suite is launched on a host with an active Docker daemon. Furthermore, live SEC EDGAR network queries remain separately gated and are never triggered during offline test runs or Docker health probes.
@@ -399,7 +388,7 @@ Finova AI evaluates environment readiness using an explicit 4-state state machin
 
 | State | Definition | Deployable? | Exit Code | Action |
 |---|---|:---:|:---:|---|
-| **`READY`** | All mandatory checks passed without warnings. | **YES** | `0` | Ready for production traffic. |
+| **`READY`** | All mandatory checks passed without warnings. | **YES** | `0` | Safe for workload execution under checked configuration. |
 | **`DEGRADED`** | Core mandatory checks passed, but non-critical warnings remain (e.g. unconfigured SEC identity in dev). | **YES** | `0` | Operable with degraded optional subsystems. |
 | **`NOT_VERIFIED`** | Mandatory acceptance checks were skipped (e.g. Docker daemon absent). | **NO** | `2` | Fulfill prerequisites and re-verify. |
 | **`BLOCKED`** | One or more mandatory checks failed (e.g. build failure, port collision). | **NO** | `1` | Fix critical failure before release. |
@@ -468,6 +457,18 @@ Finova AI **never** deletes existing SQLite databases or vector indexes automati
 - **Destructive Operations (Require Explicit User Action):**
   - `IndexingService().rebuild_index()` / `BM25IndexingService().rebuild_all_indexes()` overwrites existing vector/BM25 index files on disk (`datasets/indexes/`).
   - `docker compose down -v` **permanently deletes** named Docker volumes (`finova_data`, `finova_filings`, `finova_indexes`, `finova_logs`). Always use `docker compose down` (without `-v`) for routine shutdowns.
+
+### 7.4 SQLite Schema Versioning, Read-Only Preflight & Known Limitations
+
+- **Schema Versioning & Explicit Migrations:** `backend/data/storage.py` defines `SCHEMA_VERSION` (`1`), `SUPPORTED_SCHEMA_VERSIONS` (`{1}`), `SUPPORTED_MIGRATIONS` (explicit callable registry), and `REQUIRED_CORE_TABLES`. Older un-registered versions (`older_unsupported_version`) and newer versions (`newer_unsupported_version`) are rejected rather than silently downgraded or recreated.
+- **Transactional Migrations:** Supported migrations in `SUPPORTED_MIGRATIONS` execute inside an atomic SQLite transaction (`BEGIN` -> migration -> required-table & version post-check). Any error rolls back all schema/data changes and preserves the prior schema version.
+- **Strictly Read-Only Preflight & Inspection:**
+  - `Database.read_only_connection()` opens existing files using RFC-escaped SQLite URI `mode=ro` (`Path.as_uri()` + `?mode=ro`) with `PRAGMA query_only = ON`, never creates missing files, and never executes `PRAGMA journal_mode = WAL`.
+  - `Database.check_integrity()` inspects `PRAGMA quick_check(1)`, required tables, and `schema_migrations` (`missing_migrations_table`, `empty_migrations_table`, `invalid_migration_version`, `newer_unsupported_version`, `older_unsupported_version`, `missing_required_tables`, `missing_database`, `corrupt_database`, `locked`, `compatible`) strictly read-only, keeping `DELETE` and `WAL` journal modes and file bytes untouched.
+  - `Database.init_db()` runs `_run_readonly_preflight()` before opening any writable connection on existing files, failing closed with `DatabaseSchemaCompatibilityError` or `DatabaseCorruptionError` if incompatible or corrupt.
+- **Known WAL / Read-Only Filesystem Limitations:**
+  - If an external writer holds a database open in `WAL` mode with active `-wal` / `-shm` sidecar files on a read-only filesystem directory, standard SQLite `mode=ro` cannot map shared memory (`-shm`). Normal local/Docker deployments run with a writable `/app/data` or local workspace directory and single-writer backend discipline.
+  - Operational readiness (`READY`, `READY_DEGRADED`, `NOT_READY` on `/api/v1/health/ready` and `READY` / `DEGRADED` / `NOT_VERIFIED` / `BLOCKED` in smoke acceptance) measures runtime infrastructure availability only; it does not override claim-level financial report verification (`VERIFIED` / `PARTIALLY_VERIFIED` / `UNVERIFIED`).
 
 ---
 
