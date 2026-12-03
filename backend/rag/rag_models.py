@@ -118,12 +118,33 @@ class CalculationEvidence(BaseModel):
         default=None, description="Fiscal period start date"
     )
     period_end: str = Field(..., description="Fiscal period end date")
+    fiscal_year: int | str | None = Field(
+        default=None, description="Fiscal year of the calculation"
+    )
+    fiscal_period: str | None = Field(
+        default=None, description="Fiscal period (e.g. 'FY', 'Q1')"
+    )
+    inputs: list[dict[str, Any]] = Field(
+        default_factory=list, description="Inputs and intermediate calculations"
+    )
     input_observations: list[dict[str, Any]] = Field(
         default_factory=list,
         description="Source SEC XBRL observations used in formula computation",
     )
     calculation_status: str = Field(
         default="calculated", description="Execution receipt status"
+    )
+    direction: str | None = Field(default=None, description="Net directional trend")
+    trajectory: str | None = Field(default=None, description="Detailed intermediate trajectory classification")
+    periods: list[str] = Field(default_factory=list, description="Ordered reporting periods")
+    values: list[float] = Field(default_factory=list, description="Ordered observation values")
+    observations: list[dict[str, Any]] = Field(default_factory=list, description="Ordered observation series")
+    formula_name: str | None = Field(default=None, description="Descriptive formula name")
+    formula_expression: str | None = Field(default=None, description="Canonical mathematical formula expression")
+    supporting_receipt_ids: list[str] = Field(default_factory=list, description="Underlying calculation receipt IDs")
+    cik: str | None = Field(default=None, description="Company CIK identifier")
+    provenance_trace: list[dict[str, Any]] = Field(
+        default_factory=list, description="Underlying calculation provenance records for trend receipts"
     )
 
 

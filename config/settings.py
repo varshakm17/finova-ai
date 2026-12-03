@@ -12,12 +12,17 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Base directory of the project
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+class StartupConfigurationError(RuntimeError):
+    """Raised when required configuration or runtime directories fail startup validation."""
 
 
 class Settings(BaseSettings):
@@ -270,7 +275,7 @@ class Settings(BaseSettings):
         description="Configured LLM provider ('ollama' or mock/custom)",
     )
     OLLAMA_BASE_URL: str = Field(
-        default="http://localhost:11434",
+        default="http://127.0.0.1:11434",
         description="Base URL of local Ollama HTTP service",
     )
     OLLAMA_MODEL: str = Field(
@@ -367,10 +372,136 @@ class Settings(BaseSettings):
     @field_validator("DATABASE_URL")
     @classmethod
     def validate_sqlite_url(cls, v: str) -> str:
-        """Ensure database URL is a supported SQLite connection string."""
-        if not v.startswith("sqlite:///"):
+        """Ensure database URL is a supported non-empty SQLite connection string."""
+        cleaned = (v or "").strip()
+        if not cleaned.startswith("sqlite:///"):
             raise ValueError(f"DATABASE_URL must start with 'sqlite:///', got '{v}'")
+        db_part = cleaned[len("sqlite:///") :].strip()
+        if not db_part:
+            raise ValueError("DATABASE_URL must specify a database path or ':memory:'.")
+        return cleaned
+
+    @field_validator(
+        "APP_NAME",
+        "HOST",
+        "LOG_FILE_PATH",
+        "FILINGS_STORAGE_DIR",
+        "EMBEDDING_MODEL_NAME",
+        "EMBEDDING_INDEX_DIR",
+        "BM25_INDEX_DIR",
+    )
+    @classmethod
+    def validate_non_empty_required_string(cls, v: str, info: Any) -> str:
+        """Ensure required path/identity configuration values are non-empty."""
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError(f"{info.field_name} must be a non-empty string.")
+        return cleaned
+
+    @field_validator("API_V1_PREFIX")
+    @classmethod
+    def validate_api_prefix(cls, v: str) -> str:
+        """Ensure API version prefix is non-empty and starts with '/'."""
+        cleaned = (v or "").strip().rstrip("/")
+        if not cleaned or not cleaned.startswith("/"):
+            raise ValueError(
+                f"API_V1_PREFIX must be a non-empty path starting with '/', got '{v}'"
+            )
+        return cleaned
+
+    @field_validator("LOG_LEVEL")
+    @classmethod
+    def validate_log_level(cls, v: str) -> str:
+        """Validate and normalize logging level."""
+        valid_levels = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        cleaned = (v or "").strip().upper()
+        if cleaned not in valid_levels:
+            raise ValueError(
+                f"LOG_LEVEL must be one of {sorted(valid_levels)}, got '{v}'"
+            )
+        return cleaned
+
+    @field_validator("EMBEDDING_BACKEND")
+    @classmethod
+    def validate_embedding_backend(cls, v: str) -> str:
+        """Validate and normalize vector store backend."""
+        valid = {"auto", "faiss", "numpy"}
+        cleaned = (v or "").strip().lower()
+        if cleaned not in valid:
+            raise ValueError(
+                f"EMBEDDING_BACKEND must be one of {sorted(valid)}, got '{v}'"
+            )
+        return cleaned
+
+    @field_validator("LLM_PROVIDER")
+    @classmethod
+    def validate_llm_provider(cls, v: str) -> str:
+        """Validate LLM provider identifier."""
+        cleaned = (v or "").strip().lower()
+        if not cleaned:
+            raise ValueError("LLM_PROVIDER must not be empty.")
+        return cleaned
+
+    @field_validator("DATABASE_BUSY_TIMEOUT_MS")
+    @classmethod
+    def validate_busy_timeout(cls, v: int) -> int:
+        """Ensure SQLite busy timeout is positive."""
+        if v < 100:
+            raise ValueError(
+                f"DATABASE_BUSY_TIMEOUT_MS must be >= 100 ms, got {v}"
+            )
         return v
+
+    @field_validator("MAX_REQUEST_BODY_BYTES")
+    @classmethod
+    def validate_max_request_bytes(cls, v: int) -> int:
+        """Ensure max request payload limit is sensible."""
+        if v < 1024:
+            raise ValueError(
+                f"MAX_REQUEST_BODY_BYTES must be >= 1024 bytes, got {v}"
+            )
+        return v
+
+    @field_validator("EMBEDDING_DIMENSION")
+    @classmethod
+    def validate_embedding_dimension(cls, v: int) -> int:
+        """Ensure embedding vector dimension is strictly positive."""
+        if v < 1:
+            raise ValueError(f"EMBEDDING_DIMENSION must be >= 1, got {v}")
+        return v
+
+    @field_validator("LLM_REQUEST_TIMEOUT")
+    @classmethod
+    def validate_llm_timeout(cls, v: float) -> float:
+        """Ensure LLM request timeout is strictly positive."""
+        if v <= 0:
+            raise ValueError(f"LLM_REQUEST_TIMEOUT must be > 0, got {v}")
+        return v
+
+    @field_validator("BACKEND_API_URL", mode="before")
+    @classmethod
+    def validate_backend_api_url(cls, v: Any) -> str | None:
+        """Normalize empty values to None and reject malformed backend URLs."""
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        if not cleaned:
+            return None
+        if cleaned.startswith("://") or cleaned in ("http://", "https://"):
+            raise ValueError(f"Invalid BACKEND_API_URL: '{v}'")
+        probe = cleaned if "://" in cleaned else f"http://{cleaned}"
+        scheme = probe.split("://", 1)[0].lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(
+                f"Invalid BACKEND_API_URL scheme '{scheme}': only http/https supported."
+            )
+        parsed = urlparse(probe)
+        if not parsed.netloc or not parsed.hostname:
+            raise ValueError(f"Invalid BACKEND_API_URL: '{v}'")
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError(f"Invalid BACKEND_API_URL port: {port}")
+        return cleaned
 
     # =========================================================================
     # Helper Methods
@@ -411,13 +542,30 @@ class Settings(BaseSettings):
 
         return str((BASE_DIR / "finova.db").resolve())
 
+    def resolve_path(self, configured_path: str | Path) -> Path:
+        """Resolve a configured relative or absolute path consistently against BASE_DIR."""
+        p = Path(configured_path)
+        if not p.is_absolute():
+            return (BASE_DIR / p).resolve()
+        return p.resolve()
+
+    def resolve_runtime_paths(self) -> dict[str, Path | str]:
+        """Resolve all runtime storage, logging, and index paths."""
+        return {
+            "database_path": self.resolve_db_path(),
+            "log_file_path": self.resolve_path(self.LOG_FILE_PATH),
+            "filings_dir": self.resolve_path(self.FILINGS_STORAGE_DIR),
+            "embedding_index_dir": self.resolve_path(self.EMBEDDING_INDEX_DIR),
+            "bm25_index_dir": self.resolve_path(self.BM25_INDEX_DIR),
+        }
+
     def resolve_backend_api_url(self) -> str:
         """Resolve authoritative backend URL for API clients."""
         if self.BACKEND_API_URL and self.BACKEND_API_URL.strip():
             raw = self.BACKEND_API_URL.strip().rstrip("/")
             if not raw.startswith(("http://", "https://")):
                 raw = f"http://{raw}"
-            if not raw.endswith("/api/v1"):
+            if not raw.endswith(self.API_V1_PREFIX):
                 raw = f"{raw}{self.API_V1_PREFIX}"
             return raw
 
@@ -466,6 +614,91 @@ class Settings(BaseSettings):
                         "SEC_USER_AGENT contains an unconfigured placeholder identity."
                     )
         return warnings
+
+
+def validate_startup_configuration(
+    settings: Settings | None = None,
+    strict_production: bool = True,
+    check_writable_dirs: bool = True,
+) -> dict[str, Any]:
+    """Validate application configuration and runtime directories prior to startup.
+
+    Args:
+        settings: Optional Settings instance to validate.
+        strict_production: If True, disallow dangerous development-only settings when
+            APP_ENV == 'production'.
+        check_writable_dirs: If True, ensure required runtime directories exist and are writable.
+
+    Returns:
+        dict[str, Any]: Validation summary including resolved paths and non-fatal warnings.
+
+    Raises:
+        StartupConfigurationError: When required configuration or runtime directories are invalid.
+    """
+    cfg = settings or get_settings()
+    warnings: list[str] = []
+
+    # 1. Production safety gates (prevent accidental dev settings in production)
+    if cfg.APP_ENV == "production" and strict_production:
+        if cfg.DEBUG:
+            raise StartupConfigurationError(
+                "Refusing to start in 'production' mode with DEBUG=True. "
+                "Set DEBUG=False or switch APP_ENV=development."
+            )
+        cors_list = cfg.get_cors_origins()
+        if "*" in cors_list and cfg.CORS_ALLOW_CREDENTIALS:
+            raise StartupConfigurationError(
+                "Refusing to start in 'production' mode with wildcard CORS '*' and "
+                "CORS_ALLOW_CREDENTIALS=True. Configure explicit origins or disable credentials."
+            )
+        if cfg.resolve_db_path() == ":memory:":
+            warnings.append(
+                "Running in production mode with an in-memory SQLite database (:memory:); data will not persist."
+            )
+
+    # 2. Optional SEC User-Agent advisory
+    if not cfg.SEC_USER_AGENT or not cfg.SEC_USER_AGENT.strip():
+        warnings.append(
+            "SEC_USER_AGENT is not configured. Offline workflows work, but live SEC EDGAR requests will be blocked."
+        )
+    else:
+        from backend.data.sec_client import is_placeholder_user_agent
+
+        if is_placeholder_user_agent(cfg.SEC_USER_AGENT):
+            warnings.append(
+                "SEC_USER_AGENT uses a placeholder identity. Set a genuine institutional contact in .env before live SEC calls."
+            )
+
+    # 3. Runtime paths and directory writability checks
+    runtime_paths = cfg.resolve_runtime_paths()
+    if check_writable_dirs:
+        dirs_to_verify: list[tuple[str, Path]] = [
+            ("log_dir", Path(runtime_paths["log_file_path"]).parent),
+            ("filings_dir", Path(runtime_paths["filings_dir"])),
+            ("embedding_index_dir", Path(runtime_paths["embedding_index_dir"])),
+            ("bm25_index_dir", Path(runtime_paths["bm25_index_dir"])),
+        ]
+        db_path = runtime_paths["database_path"]
+        if db_path != ":memory:":
+            dirs_to_verify.append(("database_dir", Path(db_path).parent))
+
+        for label, dir_path in dirs_to_verify:
+            try:
+                dir_path.mkdir(parents=True, exist_ok=True)
+                probe = dir_path / ".finova_write_probe"
+                probe.write_text("ok", encoding="utf-8")
+                probe.unlink(missing_ok=True)
+            except OSError as exc:
+                raise StartupConfigurationError(
+                    f"Runtime directory '{label}' at '{dir_path}' is not writable: {exc}"
+                ) from exc
+
+    return {
+        "valid": True,
+        "environment": cfg.APP_ENV,
+        "warnings": warnings,
+        "paths": {k: str(v) for k, v in runtime_paths.items()},
+    }
 
 
 @lru_cache

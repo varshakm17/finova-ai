@@ -21,7 +21,14 @@ from backend.finance.calculation_service import (
     ALL_CALCULATION_METRICS,
     CalculationService,
 )
+from backend.finance.financial_trends import (
+    TrajectoryType,
+    classify_trajectory,
+    compute_absolute_change,
+    compute_percentage_change,
+)
 from backend.utils.logger import get_logger
+from backend.verification.period_verifier import normalize_period
 
 logger = get_logger("financial_analyst_agent")
 
@@ -75,7 +82,7 @@ class FinancialAnalystAgent(BaseFinovaAgent):
         """Parse fiscal year from period string (e.g. 'FY2023' -> 2023)."""
         if not period_str:
             return None
-        match = re.search(r"\b(20\d{2})\b", str(period_str))
+        match = re.search(r"(?:^|\D)(20\d{2})\b", str(period_str))
         if match:
             try:
                 return int(match.group(1))
@@ -97,21 +104,21 @@ class FinancialAnalystAgent(BaseFinovaAgent):
                 periods = plan.target_periods
 
             for p in periods:
-                found = re.findall(r"\b(20\d{2})\b", str(p))
+                found = re.findall(r"(?:^|\D)(20\d{2})\b", str(p))
                 for y in found:
                     years.add(int(y))
 
         # Check reporting_period in state
         period_str = state.get("reporting_period")
         if period_str:
-            found = re.findall(r"\b(20\d{2})\b", str(period_str))
+            found = re.findall(r"(?:^|\D)(20\d{2})\b", str(period_str))
             for y in found:
                 years.add(int(y))
 
         # Check user question
         question = state.get("user_question", "")
         if question:
-            found = re.findall(r"\b(20\d{2})\b", str(question))
+            found = re.findall(r"(?:^|\D)(20\d{2})\b", str(question))
             for y in found:
                 years.add(int(y))
 
@@ -207,9 +214,9 @@ class FinancialAnalystAgent(BaseFinovaAgent):
             )
 
             periods = [
-                f"FY{r.get('fiscal_year')}"
+                normalize_period(r.get("fiscal_year"))
                 if r.get("fiscal_period") in ("FY", None)
-                else f"FY{r.get('fiscal_year')}-{r.get('fiscal_period')}"
+                else f"{normalize_period(r.get('fiscal_year'))}-{r.get('fiscal_period')}"
                 for r in sorted_receipts
             ]
             values = [float(r["calculated_value"]) for r in sorted_receipts]
@@ -224,12 +231,8 @@ class FinancialAnalystAgent(BaseFinovaAgent):
                 b_v = values[i]
                 c_p = periods[i + 1]
                 c_v = values[i + 1]
-                abs_delta = round(c_v - b_v, 4)
-                pct_delta = (
-                    round(((c_v - b_v) / abs(b_v)) * 100.0, 2)
-                    if abs(b_v) > 1e-6
-                    else None
-                )
+                abs_delta = compute_absolute_change(b_v, c_v)
+                pct_delta = compute_percentage_change(b_v, c_v)
 
                 comparisons.append(
                     MetricComparison(
@@ -238,7 +241,7 @@ class FinancialAnalystAgent(BaseFinovaAgent):
                         base_value=round(b_v, 4),
                         comparison_period=c_p,
                         comparison_value=round(c_v, 4),
-                        absolute_delta=abs_delta,
+                        absolute_delta=abs_delta or 0.0,
                         percentage_delta=pct_delta,
                         unit=unit,
                     )
@@ -248,24 +251,22 @@ class FinancialAnalystAgent(BaseFinovaAgent):
             if len(values) >= 2:
                 base_v = values[0]
                 final_v = values[-1]
-                abs_change = round(final_v - base_v, 4)
-                pct_change = (
-                    round(((final_v - base_v) / abs(base_v)) * 100.0, 2)
-                    if abs(base_v) > 1e-6
-                    else None
-                )
+                abs_change = compute_absolute_change(base_v, final_v) or 0.0
+                pct_change = compute_percentage_change(base_v, final_v)
 
-                # Direction analysis
-                deltas = [values[j + 1] - values[j] for j in range(len(values) - 1)]
-                if all(abs(d) < 0.0001 for d in deltas) or abs(abs_change) < 0.0001:
-                    direction = "FLAT"
-                elif all(d > 0.0001 for d in deltas):
+                # Trajectory classification and direction analysis
+                trajectory = classify_trajectory(values)
+                if trajectory == TrajectoryType.MONOTONIC_UPWARD:
                     direction = "UPWARD"
-                elif all(d < -0.0001 for d in deltas):
+                elif trajectory == TrajectoryType.MONOTONIC_DOWNWARD:
                     direction = "DOWNWARD"
-                else:
-                    # If net shift is significant in one direction, or mixed
+                elif trajectory in (
+                    TrajectoryType.MIXED_UPWARD_NET,
+                    TrajectoryType.MIXED_DOWNWARD_NET,
+                ):
                     direction = "MIXED"
+                else:
+                    direction = "FLAT"
 
                 interpretation = self.generate_trend_interpretation(
                     metric_name=metric_name,
@@ -282,6 +283,7 @@ class FinancialAnalystAgent(BaseFinovaAgent):
                         values=[round(v, 4) for v in values],
                         unit=unit,
                         direction=direction,
+                        trajectory=trajectory.value,
                         absolute_change=abs_change,
                         percentage_change=pct_change,
                         supporting_receipt_ids=receipt_ids,
@@ -390,7 +392,7 @@ class FinancialAnalystAgent(BaseFinovaAgent):
         periods_analyzed = sorted(
             list(
                 {
-                    f"FY{r.get('fiscal_year')}"
+                    normalize_period(r.get("fiscal_year"))
                     for r in receipts_data
                     if r.get("fiscal_year") is not None
                 }

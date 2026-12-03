@@ -5,6 +5,7 @@ health diagnostics, SEC filing discovery, XBRL financial metrics,
 and statutory filing HTML ingestion with section-aware chunk inspection.
 """
 
+import html
 import sys
 from pathlib import Path
 
@@ -142,7 +143,16 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 # -----------------------------------------------------------------------------
 # Backend Health & Connectivity
 # -----------------------------------------------------------------------------
-from frontend.backend_client import check_backend_health, resolve_backend_endpoints
+from frontend.backend_client import (
+    check_backend_health,
+    classify_verification_status,
+    fetch_backend_readiness,
+    fetch_report,
+    list_reports,
+    resolve_backend_endpoints,
+    submit_report_request,
+    summarize_dashboard_runtime_status,
+)
 
 
 # -----------------------------------------------------------------------------
@@ -153,6 +163,14 @@ def main() -> None:
     endpoints = resolve_backend_endpoints(settings=settings)
     backend_url = endpoints.base_url
     is_online, health_data, health_error = check_backend_health(endpoints)
+    _, readiness_data, readiness_error = fetch_backend_readiness(endpoints)
+    runtime_status = summarize_dashboard_runtime_status(
+        is_online=is_online,
+        health_data=health_data,
+        readiness_data=readiness_data,
+        health_error=health_error,
+        readiness_error=readiness_error,
+    )
 
     # Sidebar
     with st.sidebar:
@@ -162,21 +180,26 @@ def main() -> None:
 
         # System Status Indicator
         st.markdown("**System Status**")
-        if is_online and health_data:
-            st.markdown(
-                f'<span class="badge-active">● Backend: Online (v{health_data.get("version", "0.1.0")})</span>',
-                unsafe_allow_html=True,
-            )
+        badge_cls = runtime_status["badge_class"]
+        sidebar_lbl = html.escape(runtime_status["sidebar_label"])
+        marker = "●" if runtime_status["process_alive"] else "○"
+        version_suffix = (
+            f" (v{html.escape(runtime_status['version'])})"
+            if runtime_status["process_alive"] and runtime_status["version"] != "unknown"
+            else ""
+        )
+        st.markdown(
+            f'<span class="{badge_cls}">{marker} {sidebar_lbl}{version_suffix}</span>',
+            unsafe_allow_html=True,
+        )
+        if runtime_status["process_alive"]:
             st.caption(f"Connected: `{endpoints.api_v1_url}`")
             st.caption(f"Source: `{endpoints.configured_from}`")
+            if runtime_status["state"] in ("not_ready", "ready_degraded", "readiness_unknown"):
+                st.caption(runtime_status["summary"][:120])
         else:
-            st.markdown(
-                '<span class="badge-offline">○ Backend: Offline</span>',
-                unsafe_allow_html=True,
-            )
             st.caption(f"Target: `{endpoints.health_url}`")
-            if health_error:
-                st.caption(f"Status: {health_error[:80]}...")
+            st.caption(f"Status: {runtime_status['summary'][:100]}")
             st.caption(f"Run `uvicorn backend.main:app` on port {settings.PORT}")
 
         st.markdown("---")
@@ -223,13 +246,33 @@ def main() -> None:
     if nav_selection == "Overview":
         col1, col2, col3 = st.columns(3)
         with col1:
+            if runtime_status["process_alive"]:
+                runtime_title = html.escape(
+                    f"v{runtime_status['version']} ({runtime_status['environment'].upper()})"
+                )
+                uptime_val = runtime_status.get("uptime_seconds")
+                uptime_str = (
+                    f"Uptime: {uptime_val:.1f}s · "
+                    if isinstance(uptime_val, (int, float))
+                    else ""
+                )
+                runtime_desc = html.escape(
+                    f"Backend process alive · {uptime_str}Endpoint: {endpoints.base_url}"
+                )
+            else:
+                runtime_title = html.escape(
+                    f"UI Only ({settings.APP_ENV.upper()})"
+                )
+                runtime_desc = html.escape(
+                    f"Backend API unreachable at {endpoints.base_url}; start FastAPI to enable live diagnostics and research execution."
+                )
             st.markdown(
-                """
+                f"""
                 <div class="card">
-                    <div class="metric-label">Foundation Status</div>
-                    <div class="metric-value">Session 14</div>
+                    <div class="metric-label">Runtime Environment</div>
+                    <div class="metric-value">{runtime_title}</div>
                     <p style="color: #94A3B8; font-size: 0.9rem; margin-top: 0.5rem;">
-                        Final System Validation, Deployment & Portfolio Launch
+                        {runtime_desc}
                     </p>
                 </div>
                 """,
@@ -249,13 +292,19 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
         with col3:
+            readiness_headline = html.escape(runtime_status["headline"])
+            readiness_summary = html.escape(runtime_status["summary"])
+            readiness_note = html.escape(runtime_status["operational_note"])
             st.markdown(
-                """
+                f"""
                 <div class="card">
-                    <div class="metric-label">Deployment Topology</div>
-                    <div class="metric-value">Production-Ready</div>
+                    <div class="metric-label">Operational Readiness</div>
+                    <div class="metric-value">{readiness_headline}</div>
                     <p style="color: #94A3B8; font-size: 0.9rem; margin-top: 0.5rem;">
-                        Docker Compose, multi-container architecture, health diagnostics.
+                        {readiness_summary}
+                    </p>
+                    <p style="color: #64748B; font-size: 0.78rem; margin-top: 0.35rem;">
+                        {readiness_note}
                     </p>
                 </div>
                 """,
@@ -270,8 +319,11 @@ def main() -> None:
                 with d_c1:
                     db_info = subsys.get("database", {})
                     st.markdown("**💾 Database (SQLite)**")
+                    schema_ver = db_info.get("schema_version")
+                    compat = db_info.get("compatibility_status", "unknown")
+                    schema_txt = f"v{schema_ver}" if schema_ver is not None else "none"
                     st.caption(
-                        f"Status: `{db_info.get('status', 'Unknown')}` | Tables: {db_info.get('tables_count', 0)}"
+                        f"Status: `{db_info.get('status', 'Unknown')}` | Tables: {db_info.get('tables_count', 0)} | Schema: `{schema_txt}` (`{compat}`)"
                     )
                     st.caption(
                         f"Chunks: {db_info.get('document_chunks_count', 0)} | Calculations: {db_info.get('financial_calculations_count', 0)}"
@@ -297,9 +349,9 @@ def main() -> None:
                     )
 
                     llm_info = subsys.get("llm_provider", {})
-                    st.markdown("**🤖 Local LLM Provider**")
+                    st.markdown("**🤖 Local LLM Provider (Optional)**")
                     st.caption(
-                        f"Provider: `{llm_info.get('provider_class', 'Unknown')}` | Model: `{llm_info.get('model_name', 'qwen2.5:3b')}`"
+                        f"Status: `{llm_info.get('status', 'Unknown')}` | Provider: `{llm_info.get('provider_class', 'Unknown')}` | Model: `{llm_info.get('model_name', 'qwen2.5:3b')}`"
                     )
 
                 with d_c3:
@@ -563,34 +615,51 @@ def main() -> None:
             )
 
         if submitted_report:
-            with st.spinner(
-                "Executing autonomous research planning, task retrieval, trend calculation, and verification..."
-            ):
-                try:
+            if not rep_question or not rep_question.strip():
+                st.error("Invalid request: Please provide a non-empty research objective.")
+            elif not is_online:
+                st.error(
+                    f"Backend is currently unavailable at `{endpoints.api_v1_url}`. "
+                    "Start the backend API server and verify health before generating a report."
+                )
+            else:
+                with st.spinner(
+                    "Executing autonomous research planning, task retrieval, trend calculation, and verification..."
+                ):
                     payload = {
-                        "question": rep_question,
+                        "question": rep_question.strip(),
                         "ticker": rep_ticker.strip().upper() if rep_ticker else None,
                         "reporting_period": rep_period.strip() if rep_period else None,
                         "output_format": rep_format,
                         "max_steps": rep_max_steps,
-                        "timeout_seconds": rep_timeout,
+                        "timeout_seconds": float(rep_timeout),
                     }
-                    resp = httpx.post(
-                        f"{backend_url}/api/v1/reports/generate",
-                        json=payload,
+                    ok_rep, rep_json, rep_err = submit_report_request(
+                        endpoints=endpoints,
+                        payload=payload,
                         timeout=float(rep_timeout) + 10.0,
                     )
-                    if resp.status_code == 200:
-                        st.session_state["last_report"] = resp.json()
-                        st.success(
-                            "✅ Autonomous research report successfully generated and verified!"
+                    if ok_rep and rep_json:
+                        st.session_state["last_report"] = rep_json
+                        v_cls = classify_verification_status(
+                            rep_json.get("verification_status")
                         )
+                        if v_cls["is_fully_verified"]:
+                            st.success(
+                                "✅ Autonomous research report generated and verified."
+                            )
+                        elif v_cls["has_warnings"]:
+                            st.warning(
+                                f"⚠️ Report generated with status `{v_cls['normalized']}`: {v_cls['summary']}"
+                            )
+                        else:
+                            st.error(
+                                f"🚨 Report generated, but claims are NOT verified (`{v_cls['normalized']}`): {v_cls['summary']}"
+                            )
                     else:
-                        st.error(
-                            f"Report generation failed ({resp.status_code}): {resp.text}"
-                        )
-                except Exception as exc:
-                    st.error(f"Error communicating with backend API: {exc}")
+                        if rep_json:
+                            st.session_state["last_report"] = rep_json
+                        st.error(rep_err or "Report generation failed.")
 
         # Display Report Results
         last_rep = st.session_state.get("last_report")
@@ -598,16 +667,12 @@ def main() -> None:
             st.markdown("---")
             m1, m2, m3, m4, m5 = st.columns(5)
             v_stat = last_rep.get("verification_status", "UNKNOWN")
-            is_verified = (
-                "VERIFIED" in v_stat
-                and "NOT" not in v_stat
-                and "REJECTED" not in v_stat
-            )
+            v_cls = classify_verification_status(v_stat)
 
             with m1:
-                st.metric("Report Status", last_rep.get("status", "completed").upper())
+                st.metric("Report Status", str(last_rep.get("status", "completed")).upper())
             with m2:
-                st.metric("Verification", v_stat)
+                st.metric("Verification", v_cls["normalized"])
             with m3:
                 st.metric("Sections", last_rep.get("total_sections", 0))
             with m4:
@@ -675,13 +740,17 @@ def main() -> None:
 
             with tab_verification:
                 st.markdown("#### Anti-Hallucination Claim-Level Verification Audit")
-                if is_verified:
+                if v_cls["is_fully_verified"]:
                     st.success(
-                        f"Audit Result: `{v_stat}` — All factual claims and numerical figures are grounded."
+                        f"Audit Result: `{v_cls['normalized']}` — {v_cls['summary']}"
+                    )
+                elif v_cls["has_warnings"]:
+                    st.warning(
+                        f"Audit Result: `{v_cls['normalized']}` — {v_cls['summary']}"
                     )
                 else:
-                    st.warning(
-                        f"Audit Result: `{v_stat}` — Numerical discrepancies or unsupported assertions detected."
+                    st.error(
+                        f"Audit Result: `{v_cls['normalized']}` — {v_cls['summary']}"
                     )
 
                 refs = report_obj.get("references", [])
@@ -722,50 +791,50 @@ def main() -> None:
             st.write("")
             st.button("🔄 Refresh Reports", use_container_width=True)
 
-        try:
-            params = {}
-            if filter_ticker.strip():
-                params["ticker"] = filter_ticker.strip().upper()
-            h_resp = httpx.get(
-                f"{backend_url}/api/v1/reports", params=params, timeout=10.0
-            )
-            if h_resp.status_code == 200:
-                past_reports = h_resp.json()
-                if past_reports:
-                    for rep_item in past_reports[:10]:
-                        with st.expander(
-                            f"Brief: {rep_item.get('title')} ({rep_item.get('reporting_period', 'N/A')}) - {rep_item.get('verification_status')}"
-                        ):
-                            st.write(f"**Report ID:** `{rep_item.get('report_id')}`")
-                            st.write(f"**Created At:** {rep_item.get('created_at')}")
-                            st.write(f"**Status:** {rep_item.get('status')}")
-                            if st.button(
-                                "Load Report", key=f"load_{rep_item.get('report_id')}"
-                            ):
-                                full_rep = httpx.get(
-                                    f"{backend_url}/api/v1/reports/{rep_item.get('report_id')}"
-                                ).json()
-                                st.session_state["last_report"] = {
-                                    "status": full_rep.get("status"),
-                                    "verification_status": full_rep.get(
-                                        "verification_status"
-                                    ),
-                                    "report": full_rep,
-                                    "markdown_content": full_rep.get(
-                                        "markdown_content"
-                                    ),
-                                    "html_content": full_rep.get("html_content"),
-                                    "total_sections": len(full_rep.get("sections", [])),
-                                    "total_evidence_cited": len(
-                                        full_rep.get("references", [])
-                                    ),
-                                    "plan_summary": "Retrieved from persistent storage.",
-                                }
-                                st.rerun()
-                else:
-                    st.caption("No historical research briefs found.")
-        except Exception as exc:
-            st.caption(f"Unable to load historical reports: {exc}")
+        ok_hist, past_reports, hist_err = list_reports(
+            endpoints=endpoints,
+            ticker=filter_ticker.strip() if filter_ticker.strip() else None,
+            timeout=10.0,
+        )
+        if not ok_hist:
+            st.caption(hist_err or "Unable to load historical reports.")
+        elif past_reports:
+            for rep_item in past_reports[:10]:
+                with st.expander(
+                    f"Brief: {rep_item.get('title')} ({rep_item.get('reporting_period', 'N/A')}) - {rep_item.get('verification_status')}"
+                ):
+                    st.write(f"**Report ID:** `{rep_item.get('report_id')}`")
+                    st.write(f"**Created At:** {rep_item.get('created_at')}")
+                    st.write(f"**Status:** {rep_item.get('status')}")
+                    if st.button(
+                        "Load Report", key=f"load_{rep_item.get('report_id')}"
+                    ):
+                        ok_full, full_rep, full_err = fetch_report(
+                            endpoints=endpoints,
+                            report_id=str(rep_item.get("report_id")),
+                            timeout=10.0,
+                        )
+                        if ok_full and full_rep:
+                            st.session_state["last_report"] = {
+                                "report_id": full_rep.get("report_id"),
+                                "status": full_rep.get("status"),
+                                "verification_status": full_rep.get(
+                                    "verification_status"
+                                ),
+                                "report": full_rep,
+                                "markdown_content": full_rep.get("markdown_content"),
+                                "html_content": full_rep.get("html_content"),
+                                "total_sections": len(full_rep.get("sections", [])),
+                                "total_evidence_cited": len(
+                                    full_rep.get("references", [])
+                                ),
+                                "plan_summary": "Retrieved from persistent storage.",
+                            }
+                            st.rerun()
+                        else:
+                            st.error(full_err or "Unable to load selected report.")
+        else:
+            st.caption("No historical research briefs found.")
 
     # -------------------------------------------------------------------------
     # View 2: Multi-Agent Research (Session 10)
@@ -888,7 +957,14 @@ def main() -> None:
                 )
             with m_col5:
                 v_stat = last_run.get("verification_status") or "N/A"
-                st.metric("Verification", v_stat)
+                v_cls_agent = classify_verification_status(v_stat)
+                st.metric("Verification", v_cls_agent["normalized"])
+
+            if last_run.get("verification_status") and not v_cls_agent["is_fully_verified"]:
+                if v_cls_agent["has_warnings"]:
+                    st.warning(f"Verification notice (`{v_cls_agent['normalized']}`): {v_cls_agent['summary']}")
+                else:
+                    st.error(f"Verification status (`{v_cls_agent['normalized']}`): {v_cls_agent['summary']}")
 
             # Warning callouts if any
             if last_run.get("warnings"):
@@ -1874,7 +1950,7 @@ def main() -> None:
                     st.markdown(
                         f"""
                         <div class="card">
-                            <strong style="color: #00B4D8;">🧠 Dense Vector Index (Session 05)</strong>
+                            <strong style="color: #00B4D8;">🧠 Dense Vector Index</strong>
                             <div style="margin-top: 0.4rem; color: #F8FAFC; font-size: 0.95rem;">
                                 <strong>Vectors:</strong> {stats.get("index_size", 0):,} |
                                 <strong>Backend:</strong> {str(stats.get("active_backend", "")).upper()} |
@@ -1900,7 +1976,7 @@ def main() -> None:
                     st.markdown(
                         f"""
                         <div class="card">
-                            <strong style="color: #06D6A0;">📚 BM25 Sparse Index (Session 06)</strong>
+                            <strong style="color: #06D6A0;">📚 BM25 Sparse Index</strong>
                             <div style="margin-top: 0.4rem; color: #F8FAFC; font-size: 0.95rem;">
                                 <strong>Indexed Chunks:</strong> {bstats.get("total_chunks", 0):,} |
                                 <strong>Vocab:</strong> {bstats.get("vocab_size", 0):,} words
@@ -2993,9 +3069,7 @@ def main() -> None:
     # View 5: Agent Architecture
     # -------------------------------------------------------------------------
     elif nav_selection == "Agent Architecture":
-        st.markdown(
-            "### 🤖 Multi-Agent Architecture Blueprint (Session 10 Operational)"
-        )
+        st.markdown("### 🤖 Multi-Agent Architecture Blueprint")
         st.markdown(
             "Finova AI orchestrates specialized agents using LangGraph state graphs to deliver verified financial reports."
         )

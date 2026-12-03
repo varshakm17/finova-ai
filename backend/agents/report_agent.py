@@ -24,6 +24,7 @@ from backend.agents.state import FinovaAgentState
 from backend.llm import get_llm_provider
 from backend.llm.llm_provider import LLMProvider
 from backend.utils.logger import get_logger
+from backend.verification.period_verifier import normalize_period
 from config.settings import Settings, get_settings
 
 logger = get_logger("report_agent")
@@ -69,7 +70,7 @@ class ReportAgent(BaseFinovaAgent):
                 if isinstance(val, float)
                 else str(val)
             )
-            fy = f"FY{cinfo.get('fiscal_year', '')}"
+            fy = normalize_period(cinfo.get("fiscal_year", "")) or f"FY{cinfo.get('fiscal_year', '')}"
             formula = cinfo.get("formula_expression") or cinfo.get("formula_name", "")
             rows.append([metric, fy, val_str, unit, f"[{cid}] ({formula})"])
 
@@ -151,7 +152,8 @@ class ReportAgent(BaseFinovaAgent):
                     filing_name=f"{cinfo.get('metric_name', '')} Calculation",
                     form_type="Deterministic Python Engine",
                     filing_date=datetime.now(UTC).strftime("%Y-%m-%d"),
-                    reporting_period=f"FY{cinfo.get('fiscal_year', '')}",
+                    reporting_period=normalize_period(cinfo.get("fiscal_year", ""))
+                    or f"FY{cinfo.get('fiscal_year', '')}",
                     accession_number=cinfo.get("calculation_id"),
                     sec_url=None,
                     description=f"{cinfo.get('formula_name', '')}: {cinfo.get('formula_expression', '')}",
@@ -164,6 +166,7 @@ class ReportAgent(BaseFinovaAgent):
                 ReportReference(
                     ref_type="filing_passage",
                     citation_id=eid,
+                    chunk_id=einfo.get("chunk_id"),
                     filing_name=f"{einfo.get('company_name', '')} {einfo.get('filing_type', '10-K')}",
                     form_type=einfo.get("filing_type", "10-K"),
                     filing_date=einfo.get("filing_date"),
@@ -216,14 +219,17 @@ class ReportAgent(BaseFinovaAgent):
         order += 1
 
         # 2. Company Overview
+        first_eid = next(iter(evidence_map.keys()), "")
+        first_cid = next(iter(calc_map.keys()), "")
         overview_lines = [
             f"### Business Profile: {company_name} ({ticker})\n",
         ]
         if section_findings.get("company_overview"):
             overview_lines.extend(section_findings["company_overview"][:4])
         else:
+            cite = f" [{first_eid}]" if first_eid else ""
             overview_lines.append(
-                f"{company_name} operates within statutory reporting guidelines under SEC jurisdiction."
+                f"{company_name} operates within statutory reporting guidelines under SEC jurisdiction{cite}."
             )
         sections.append(
             ReportSection(
@@ -269,10 +275,24 @@ class ReportAgent(BaseFinovaAgent):
         if trends:
             hist_lines.append("#### Directional Trend Interpretations\n")
             for tr in trends:
-                metric = tr.get("metric_name", "").replace("_", " ").title()
+                m_raw = tr.get("metric_name", "")
+                metric = m_raw.replace("_", " ").title()
                 dir_label = tr.get("direction", "")
                 notes = tr.get("interpretation_notes", "")
-                hist_lines.append(f"- **{metric} ({dir_label})**: {notes}")
+                matching_cids = [
+                    cid
+                    for cid, cinfo in calc_map.items()
+                    if cinfo.get("metric_name") == f"{m_raw} Trend"
+                ]
+                if not matching_cids:
+                    matching_cids = [
+                        cid
+                        for cid, cinfo in calc_map.items()
+                        if cinfo.get("metric_name") == m_raw
+                        or cinfo.get("metric_name") == metric
+                    ]
+                cite_suffix = f" [{matching_cids[0]}]" if matching_cids else ""
+                hist_lines.append(f"- **{metric} ({dir_label})**: {notes}{cite_suffix}")
 
         sections.append(
             ReportSection(
@@ -281,6 +301,11 @@ class ReportAgent(BaseFinovaAgent):
                 order_index=order,
                 content_markdown="\n\n".join(hist_lines),
                 tables=[comp_table] if comp_table.rows else [],
+                calculation_ids=[
+                    cid
+                    for cid, cinfo in calc_map.items()
+                    if "Trend" in cinfo.get("metric_name", "")
+                ],
             )
         )
         order += 1
@@ -344,19 +369,56 @@ class ReportAgent(BaseFinovaAgent):
         # 7. Key Findings & Synthesis
         takeaways = [
             "### Synthesis of Core Evidence\n",
-            f"1. **Operational Scale:** {company_name} maintains established market operations documented in statutory SEC submissions.",
         ]
+        if section_findings.get("company_overview"):
+            takeaways.append(
+                f"1. **Business Architecture:** {section_findings['company_overview'][0]}"
+            )
+        else:
+            takeaways.append(
+                f"1. **Corporate Architecture:** {company_name} maintains established market operations documented in statutory SEC submissions."
+            )
+
         if calc_map:
-            takeaways.append(
-                f"2. **Financial Verification:** {len(calc_map)} deterministic calculation receipts substantiate reported profitability and liquidity metrics."
+            primary_cid = None
+            for cid, cinfo in calc_map.items():
+                m_lower = cinfo.get("metric_name", "").lower()
+                if "revenue" in m_lower or "margin" in m_lower:
+                    primary_cid = cid
+                    break
+            primary_cid = primary_cid or first_cid
+            cinfo = calc_map[primary_cid]
+            val = cinfo.get("calculated_value")
+            unit = cinfo.get("unit", "")
+            val_str = (
+                f"{val:.2f}%"
+                if unit == "percentage" and isinstance(val, (int, float))
+                else f"{val} {unit}"
             )
-        if trends:
+            m_name = cinfo.get("metric_name", "").replace("_", " ").title()
             takeaways.append(
-                f"3. **Trend Stability:** Observed {len(trends)} primary financial trajectories reflecting underlying operational momentum."
+                f"2. **Financial Performance:** Verified deterministic calculation establishes {m_name} at {val_str} for the target period [{primary_cid}]."
             )
+
+        if section_findings.get("business_operations_mda"):
+            takeaways.append(
+                f"3. **Operational Dynamics:** {section_findings['business_operations_mda'][0]}"
+            )
+        elif trends:
+            t = trends[0]
+            m_name = t.get("metric_name", "").replace("_", " ").title()
+            dir_str = t.get("direction", "stable").lower()
+            takeaways.append(
+                f"3. **Longitudinal Trajectory:** Multi-period trajectory indicates a {dir_str} trend in {m_name} across reporting periods [{first_cid}]."
+            )
+
         if section_findings.get("risk_factors"):
             takeaways.append(
-                "4. **Risk Profile:** Management identifies competitive, operational, and macroeconomic factors as key monitoring indicators."
+                f"4. **Strategic Risk Profile:** {section_findings['risk_factors'][0]}"
+            )
+        else:
+            takeaways.append(
+                "4. **Strategic Risk Profile:** Statutory risk disclosures identify operational and market uncertainties."
             )
 
         sections.append(
@@ -376,8 +438,9 @@ class ReportAgent(BaseFinovaAgent):
         for cid, cinfo in calc_map.items():
             metric = cinfo.get("metric_name", "")
             fy = cinfo.get("fiscal_year", "")
+            norm_fy = normalize_period(fy) or f"FY{fy}"
             ref_lines.append(
-                f"- **[{cid}]**: Deterministic Python receipt for {metric} (FY{fy}) via XBRL facts."
+                f"- **[{cid}]**: Deterministic Python receipt for {metric} ({norm_fy}) via XBRL facts."
             )
         for eid, einfo in evidence_map.items():
             sec = einfo.get("section_identifier", "")
@@ -627,6 +690,11 @@ class ReportAgent(BaseFinovaAgent):
             verification_status="UNVERIFIED",
         )
 
+        total_ev = sum(1 for r in references if r.ref_type != "calculation_receipt")
+        total_calc = sum(
+            1 for r in references if r.ref_type == "calculation_receipt"
+        )
+
         report = FinancialResearchReport(
             report_id=report_id,
             request_id=request_id,
@@ -642,6 +710,8 @@ class ReportAgent(BaseFinovaAgent):
             html_content=html_content,
             sections=sections,
             references=references,
+            total_evidence_cited=total_ev,
+            total_calculations_cited=total_calc,
             metadata=metadata,
             warnings=warnings,
         )

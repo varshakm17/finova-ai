@@ -18,6 +18,7 @@ class ClaimType(str, Enum):
     RISK_OR_BUSINESS = "risk_or_business"
     PERFORMANCE_STATEMENT = "performance_statement"
     GENERAL_FACT = "general_fact"
+    STRUCTURAL_STATEMENT = "structural_statement"
 
 
 class VerificationOutcome(str, Enum):
@@ -135,6 +136,10 @@ class NumericVerificationDetail(BaseModel):
     discrepancy_details: str = Field(
         default="", description="Human-readable explanation of check"
     )
+    matched_field: str | None = Field(
+        default=None,
+        description="Exact field or input observation that supported the claim",
+    )
     tolerance_pct_applied: float = Field(
         default=1.0, description="Allowed percentage tolerance"
     )
@@ -188,6 +193,26 @@ class ClaimVerificationResult(BaseModel):
     claim_id: str = Field(..., description="Evaluated claim identifier")
     claim_text: str = Field(..., description="Text of evaluated claim")
     outcome: VerificationOutcome = Field(..., description="Verdict")
+    claim_type: ClaimType = Field(
+        default=ClaimType.GENERAL_FACT, description="Category of assertion"
+    )
+    numeric_values: list[NumericClaimValue] = Field(
+        default_factory=list, description="Extracted quantitative entities"
+    )
+    mentioned_company: str | None = Field(
+        default=None, description="Company referred to in claim"
+    )
+    mentioned_period: str | None = Field(
+        default=None, description="Reporting period referred to in claim"
+    )
+    citation_ids: list[str] = Field(
+        default_factory=list,
+        description="Original citations linked to the claim",
+    )
+    is_verifiable: bool = Field(
+        default=True,
+        description="Whether claim is eligible for empirical verification",
+    )
     supporting_evidence_ids: list[str] = Field(
         default_factory=list,
         description="Evidence IDs confirming the claim",

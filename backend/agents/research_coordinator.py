@@ -7,11 +7,17 @@ Guarantees verified evidence mapping and provenance tracking for report generati
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from backend.agents.base_agent import BaseFinovaAgent
 from backend.agents.state import FinovaAgentState
+from backend.finance.financial_trends import (
+    build_trend_receipt,
+    verify_trend_math,
+)
 from backend.utils.logger import get_logger
+from backend.verification.period_verifier import normalize_period
 
 logger = get_logger("research_coordinator")
 
@@ -36,9 +42,11 @@ class ResearchCoordinator(BaseFinovaAgent):
 
         # Gather from state retrieved_evidence
         for ev in retrieved_evidence:
-            chunk_id = str(
-                ev.get("chunk_id") or ev.get("id") or hash(ev.get("text", ""))
-            )
+            cid_val = ev.get("chunk_id") or ev.get("id")
+            if not cid_val or not isinstance(cid_val, str) or cid_val.startswith("synthetic_"):
+                logger.warning("Rejecting untraceable evidence passage lacking valid chunk_id: %s", ev)
+                continue
+            chunk_id = str(cid_val)
             if chunk_id not in seen_chunks:
                 seen_chunks.add(chunk_id)
                 deduped_evidence.append(ev)
@@ -47,9 +55,11 @@ class ResearchCoordinator(BaseFinovaAgent):
         for tr in task_results:
             t_evidence = tr.get("retrieved_evidence", [])
             for ev in t_evidence:
-                chunk_id = str(
-                    ev.get("chunk_id") or ev.get("id") or hash(ev.get("text", ""))
-                )
+                cid_val = ev.get("chunk_id") or ev.get("id")
+                if not cid_val or not isinstance(cid_val, str) or cid_val.startswith("synthetic_"):
+                    logger.warning("Rejecting untraceable evidence passage lacking valid chunk_id: %s", ev)
+                    continue
+                chunk_id = str(cid_val)
                 if chunk_id not in seen_chunks:
                     seen_chunks.add(chunk_id)
                     deduped_evidence.append(ev)
@@ -57,17 +67,35 @@ class ResearchCoordinator(BaseFinovaAgent):
         evidence_map: dict[str, dict[str, Any]] = {}
         for idx, ev in enumerate(deduped_evidence, start=1):
             cid = f"E{idx}"
+            chunk_id = str(ev.get("chunk_id") or ev.get("id"))
+            accn = ev.get("accession_number", "")
+            raw_url = ev.get("source_url") or ev.get("filing_url")
+            if raw_url and raw_url.strip() not in {"https://www.sec.gov", "https://www.sec.gov/"}:
+                src_url = raw_url.strip()
+            elif accn:
+                accn_no_dash = accn.replace("-", "")
+                cik = ev.get("cik", "")
+                if cik:
+                    cik_lstrip = str(int(cik)) if str(cik).isdigit() else str(cik).lstrip("0")
+                    src_url = f"https://www.sec.gov/Archives/edgar/data/{cik_lstrip}/{accn_no_dash}/"
+                else:
+                    src_url = None
+            else:
+                src_url = None
+
             evidence_map[cid] = {
                 "citation_id": cid,
-                "chunk_id": ev.get("chunk_id") or ev.get("id"),
-                "company_name": ev.get("company_name", "Target Company"),
+                "chunk_id": chunk_id,
+                "company_name": ev.get("company_name", ""),
                 "ticker": ev.get("ticker", ""),
                 "section_identifier": ev.get("section_identifier", "Disclosures"),
-                "accession_number": ev.get("accession_number", "N/A"),
-                "filing_date": ev.get("filing_date", "N/A"),
+                "section_title": ev.get("section_title", "Disclosures"),
+                "accession_number": accn,
+                "filing_date": ev.get("filing_date", ""),
+                "report_date": ev.get("report_date"),
                 "filing_type": ev.get("filing_type") or ev.get("form_type", "10-K"),
                 "text": ev.get("text") or ev.get("chunk_text", ""),
-                "source_url": ev.get("source_url") or ev.get("filing_url"),
+                "source_url": src_url,
             }
 
         return evidence_map, deduped_evidence
@@ -75,8 +103,9 @@ class ResearchCoordinator(BaseFinovaAgent):
     def build_calculation_map(
         self,
         calculation_results: list[dict[str, Any]],
+        trends: list[Any] | None = None,
     ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-        """Map deterministic calculation receipts to citation IDs (C1, C2, ...)."""
+        """Map deterministic calculation receipts and multi-period trends to citation IDs (C1, C2, ...)."""
         calc_map: dict[str, dict[str, Any]] = {}
         valid_receipts: list[dict[str, Any]] = []
 
@@ -102,6 +131,46 @@ class ResearchCoordinator(BaseFinovaAgent):
                 "period_end": r.get("period_end", ""),
                 "inputs": r.get("inputs", []),
             }
+
+        # Session 18.1.2: Register mathematically auditable longitudinal trend calculation receipts
+        if trends:
+            for tr in trends:
+                tr_dict = (
+                    tr
+                    if isinstance(tr, dict)
+                    else tr.model_dump()
+                    if hasattr(tr, "model_dump")
+                    else {}
+                )
+                m_name = tr_dict.get("metric_name", "")
+                if not m_name:
+                    continue
+                next_idx = len(calc_map) + 1
+                cid = f"C{next_idx}"
+                periods = tr_dict.get("periods", [])
+                values = tr_dict.get("values", [])
+                unit = tr_dict.get("unit", "")
+                supporting_ids = tr_dict.get("supporting_receipt_ids", [])
+
+                trend_receipt = build_trend_receipt(
+                    metric_name=m_name,
+                    periods=periods,
+                    values=values,
+                    unit=unit,
+                    citation_id=cid,
+                    supporting_receipt_ids=supporting_ids,
+                )
+                if not trend_receipt:
+                    logger.warning("Omitting unverified or incomplete trend receipt for %s", m_name)
+                    continue
+
+                is_valid, reason = verify_trend_math(trend_receipt)
+                if not is_valid:
+                    logger.warning("Omitting mathematically invalid trend receipt for %s: %s", m_name, reason)
+                    continue
+
+                calc_map[cid] = trend_receipt
+                valid_receipts.append(trend_receipt)
 
         return calc_map, valid_receipts
 
@@ -133,8 +202,9 @@ class ResearchCoordinator(BaseFinovaAgent):
                 if unit == "percentage" and isinstance(val, (int, float))
                 else f"{val} {unit}"
             )
+            norm_fy = normalize_period(fy) or f"FY{fy}"
             fact_str = (
-                f"Deterministic calculation of {metric} for FY{fy}: {val_fmt} [{cid}]"
+                f"Deterministic calculation of {metric} for {norm_fy}: {val_fmt} [{cid}]"
             )
             sections["financial_performance"].append(fact_str)
 
@@ -155,14 +225,69 @@ class ResearchCoordinator(BaseFinovaAgent):
                     else "the period"
                 )
                 pct_str = f" ({pct_chg:+.1f}%)" if pct_chg is not None else ""
-                t_str = f"{metric} showed a {direction.lower()} trend across {p_span} with a net change of {abs_chg:+.2f} {unit}{pct_str}. {notes}"
+                matching_cids = [
+                    cid
+                    for cid, cinfo in calc_map.items()
+                    if cinfo.get("metric_name") == f"{metric} Trend"
+                ] or [
+                    cid
+                    for cid, cinfo in calc_map.items()
+                    if cinfo.get("metric_name") == metric
+                ]
+                cite_str = f" [{matching_cids[0]}]" if matching_cids else ""
+                t_str = f"{metric} showed a {direction.lower()} trend across {p_span} with a net change of {abs_chg:+.2f} {unit}{pct_str}{cite_str}. {notes}"
                 sections["historical_comparison"].append(t_str)
 
         # 3. Narrative findings by section identifier from SEC filings
         for eid, einfo in evidence_map.items():
-            sec_id = str(einfo.get("section_identifier", "")).lower()
+            sec_id = (
+                str(einfo.get("section_identifier", ""))
+                .lower()
+                .replace("_", " ")
+                .replace("-", " ")
+            )
             text = einfo.get("text", "").strip()
-            summary_snippet = text[:280] + ("..." if len(text) > 280 else "")
+
+            # Clean snippet for narrative findings: extract non-table sentences if tabular
+            raw_lines = [line_item.strip() for line_item in text.splitlines() if line_item.strip()]
+            narrative_lines = [
+                line_item
+                for line_item in raw_lines
+                if not line_item.startswith("|") and line_item.count("|") < 2
+            ]
+            narrative_text = " ".join(narrative_lines).strip()
+            if not narrative_text or len(narrative_text.split()) < 6:
+                # Chunk is purely tabular or fragmentary; it remains in evidence_map for reference, but not as narrative text
+                continue
+
+            if len(narrative_text) > 280:
+                # Look for sentence boundary (. , ? , ! ) within first 280 chars if after char 80
+                period_matches = [
+                    m.end()
+                    for m in re.finditer(r"\.\s+|\?\s+|\!\s+", narrative_text[:280])
+                    if m.end() > 80
+                ]
+                if period_matches:
+                    cut_idx = period_matches[-1]
+                    clean_snippet = re.sub(r"\s+", " ", narrative_text[:cut_idx]).strip()
+                    summary_snippet = clean_snippet
+                else:
+                    cut_idx = narrative_text.rfind(" ", 0, 280)
+                    if cut_idx <= 0:
+                        cut_idx = 280
+                    clean_snippet = re.sub(r"\s+", " ", narrative_text[:cut_idx]).strip()
+                    summary_snippet = clean_snippet + "..."
+            else:
+                summary_snippet = re.sub(r"\s+", " ", narrative_text).strip()
+
+            # Ensure snippet contains a substantive statement (at least 5 words and not just dates/headers)
+            clean_test = re.sub(r"[^a-zA-Z\s]", "", summary_snippet).strip()
+            if len(clean_test.split()) < 4:
+                continue
+            if re.match(r"^(?:ITEM\s+\d+[a-z]?|PART\s+[IVX]+|\d{4})\.?$", summary_snippet, re.IGNORECASE):
+                continue
+            if summary_snippet.isupper() and len(summary_snippet.split()) < 6:
+                continue
 
             if "item 1a" in sec_id or "risk" in sec_id:
                 sections["risk_factors"].append(
@@ -194,19 +319,21 @@ class ResearchCoordinator(BaseFinovaAgent):
                 target_sec = "financial_performance"
 
             for f in findings:
+                if f.startswith("Retrieved ") and "evidence passages" in f:
+                    continue
                 if f not in sections[target_sec]:
                     sections[target_sec].append(f)
 
         # 5. Executive summary compilation
-        if sections["financial_performance"]:
+        if sections["financial_performance"] and calc_map:
             sections["executive_summary"].append(
                 f"Financial calculations yielded {len(calc_map)} verified deterministic receipts across key ratios and profitability metrics."
             )
-        if sections["historical_comparison"]:
+        if sections["historical_comparison"] and calc_map:
             sections["executive_summary"].append(
                 f"Longitudinal analysis identified {len(sections['historical_comparison'])} multi-period metric trends."
             )
-        if sections["risk_factors"]:
+        if sections["risk_factors"] and evidence_map:
             sections["executive_summary"].append(
                 f"Identified {len(sections['risk_factors'])} primary operational and statutory risk factors."
             )
@@ -239,7 +366,8 @@ class ResearchCoordinator(BaseFinovaAgent):
                 if unit == "percentage" and isinstance(val, (int, float))
                 else f"{val} {unit}"
             )
-            categorized["calculated"].append(f"{metric} in FY{fy}: {val_fmt} [{cid}]")
+            norm_fy = normalize_period(fy) or f"FY{fy}"
+            categorized["calculated"].append(f"{metric} in {norm_fy}: {val_fmt} [{cid}]")
 
         # Narrative facts
         for eid, einfo in evidence_map.items():
@@ -283,7 +411,12 @@ class ResearchCoordinator(BaseFinovaAgent):
         evidence_map, deduped_evidence = self.build_evidence_map(
             retrieved_evidence, task_results
         )
-        calc_map, valid_receipts = self.build_calculation_map(calculation_results)
+        trends_raw = (
+            financial_analysis.get("trends", []) if financial_analysis else []
+        )
+        calc_map, valid_receipts = self.build_calculation_map(
+            calculation_results, trends=trends_raw
+        )
 
         section_findings = self.organize_section_findings(
             evidence_map=evidence_map,
@@ -322,6 +455,8 @@ class ResearchCoordinator(BaseFinovaAgent):
 
         return {
             "consolidated_findings": consolidated,
+            "calculation_map": calc_map,
+            "calculation_results": valid_receipts,
             "retrieved_evidence": deduped_evidence,
             "current_step": "research_coordinator",
             "warnings": warnings,

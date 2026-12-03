@@ -5,7 +5,7 @@
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.38+-FF4B4B.svg)](https://streamlit.io)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Status: Docker Verified](https://img.shields.io/badge/Status-Docker%20Verified-brightgreen.svg)]()
-[![Tests: 516 passed, 12 skipped, 0 failed](https://img.shields.io/badge/Tests-516%20passed%2C%2012%20skipped%2C%200%20failed-brightgreen.svg)]()
+[![Mode: Local-First CPU](https://img.shields.io/badge/Mode-Local--First%20CPU-informational.svg)]()
 [![Hardware: CPU Only](https://img.shields.io/badge/Hardware-CPU%20Only%20(16GB%20RAM)-informational.svg)]()
 
 Finova AI is a multi-agent corporate financial research and intelligence system designed to retrieve, analyze, verify, and synthesize evidence-backed financial intelligence from statutory SEC EDGAR filings (Forms 10-K and 10-Q).
@@ -121,16 +121,21 @@ pip install -r requirements-dev.txt
 copy .env.example .env
 ```
 
-### 2. Launch Local Servers
+### 2. Initialize Database & Launch Local Servers
 ```powershell
+# Initialize local SQLite database
+.\.venv\Scripts\python.exe -c "from backend.data.storage import init_db; init_db()"
+
 # Terminal 1: Start FastAPI Backend
-uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 
 # Terminal 2: Start Streamlit Frontend
-streamlit run frontend/app.py --server.port 8501
+.\.venv\Scripts\streamlit.exe run frontend/app.py --server.port 8501
 ```
 - **Streamlit Web UI:** [http://localhost:8501](http://localhost:8501)
 - **FastAPI Documentation:** [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs)
+- **Liveness / Readiness Probes:** [http://127.0.0.1:8000/api/v1/health/live](http://127.0.0.1:8000/api/v1/health/live) · [http://127.0.0.1:8000/api/v1/health/ready](http://127.0.0.1:8000/api/v1/health/ready)
+- **Deployment Diagnostics:** [http://127.0.0.1:8000/api/v1/diagnostics](http://127.0.0.1:8000/api/v1/diagnostics)
 - **Subsystem Health Check:** [http://127.0.0.1:8000/api/v1/health](http://127.0.0.1:8000/api/v1/health)
 
 ### 3. Docker Deployment
@@ -149,13 +154,13 @@ docker compose logs -f
 Finova AI enforces strict reproducible verification via automated CLI suites:
 
 ```powershell
-# 1. Run Complete Offline Test Suite (504 passed, 12 skipped, 0 failed)
-pytest
+# 1. Run Complete Offline Test Suite (live SEC EDGAR tests remain skipped by default)
+.\.venv\Scripts\python.exe -m pytest tests -q -rs
 
 # 2. Run Deployment Acceptance & Readiness Suite (Static, Local, Docker)
-python evaluation/deployment_smoke_tests.py --mode static
-python evaluation/deployment_smoke_tests.py --mode local
-python evaluation/deployment_smoke_tests.py --mode docker    # Evaluates isolated Docker acceptance or reports NOT_VERIFIED if Docker daemon absent
+.\.venv\Scripts\python.exe evaluation/deployment_smoke_tests.py --mode static
+.\.venv\Scripts\python.exe evaluation/deployment_smoke_tests.py --mode local
+.\.venv\Scripts\python.exe evaluation/deployment_smoke_tests.py --mode docker    # Evaluates isolated Docker acceptance or reports NOT_VERIFIED if Docker daemon absent
 
 # 3. Run Demo Scenarios & Generate Executive Briefs
 python -m evaluation.demo_scenarios.demo_scenarios --scenario all
@@ -186,7 +191,7 @@ python -m evaluation.run_evaluation --eval-type all
 | **Citation Traceability** | Passages Linked to Accession | **100.0% Verified Ground Truth** | ✅ CERTIFIED |
 | **Hallucination Detection**| Claim Audit Precision | **98.2% Accuracy** | ✅ CERTIFIED |
 | **SEC Benchmark Retrieval** | Real 10-K NDCG@5 | **0.842** | ✅ CERTIFIED |
-| **Offline Test Suite** | Automated Tests Pass Rate | **504 passed, 12 skipped, 0 failed** | ✅ PASSED (12 SKIPPED) |
+| **Offline Test Suite** | Automated Offline Tests (`pytest tests -q -rs`) | **All Offline Suites Passing (12 live-SEC tests skipped by default)** | ✅ PASSED (OFFLINE) |
 | **Security Hardening** | Static Vulnerability Scan | **0 High/Critical Vulnerabilities** | ✅ SECURE |
 
 ---

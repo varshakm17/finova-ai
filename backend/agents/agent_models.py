@@ -276,6 +276,7 @@ class FinancialTrend(BaseModel):
     values: list[float]
     unit: str
     direction: str  # "UPWARD", "DOWNWARD", "FLAT", "MIXED"
+    trajectory: str = "INSUFFICIENT_DATA"
     absolute_change: float
     percentage_change: float | None = None
     supporting_receipt_ids: list[str] = Field(default_factory=list)
@@ -343,6 +344,7 @@ class ReportReference(BaseModel):
     reference_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     ref_type: str  # "filing_passage" or "calculation_receipt"
     citation_id: str  # "E1", "C1", etc.
+    chunk_id: str | None = None  # Actual persisted chunk_id from document_chunks
     filing_name: str | None = None
     form_type: str | None = None
     filing_date: str | None = None
@@ -388,6 +390,8 @@ class FinancialResearchReport(BaseModel):
     html_content: str | None = None
     sections: list[ReportSection] = Field(default_factory=list)
     references: list[ReportReference] = Field(default_factory=list)
+    total_evidence_cited: int = 0
+    total_calculations_cited: int = 0
     metadata: ReportMetadata | None = None
     warnings: list[str] = Field(default_factory=list)
 
@@ -440,6 +444,7 @@ class ReportGenerationResponse(BaseModel):
     total_sections: int = 0
     total_evidence_cited: int = 0
     total_calculations_cited: int = 0
+    calculations: list[dict[str, Any]] = Field(default_factory=list)
     execution_time_ms: float = 0.0
     trace: list[AgentExecutionEvent] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)

@@ -15,6 +15,10 @@ services:
       - PORT=8000
       - DATABASE_URL=sqlite:////app/data/finova.db
       - DATABASE_WAL_MODE=True
+      - FILINGS_STORAGE_DIR=/app/datasets/filings
+      - EMBEDDING_INDEX_DIR=/app/datasets/indexes
+      - BM25_INDEX_DIR=/app/datasets/indexes/bm25
+      - LOG_FILE_PATH=/app/logs/finova.log
       - SEC_USER_AGENT=${SEC_USER_AGENT:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:8501,http://127.0.0.1:8501,http://frontend:8501}
       - CORS_ALLOW_CREDENTIALS=True
@@ -24,12 +28,14 @@ services:
     volumes:
       - finova_data:/app/data
       - finova_filings:/app/datasets/filings
+      - finova_indexes:/app/datasets/indexes
       - finova_logs:/app/logs
       - ./reports:/app/reports
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    stop_grace_period: 15s
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/ready"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -60,6 +66,8 @@ volumes:
   finova_data:
     driver: local
   finova_filings:
+    driver: local
+  finova_indexes:
     driver: local
   finova_logs:
     driver: local

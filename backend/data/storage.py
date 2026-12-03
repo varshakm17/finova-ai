@@ -6,7 +6,8 @@ upsert transactions, and querying for companies, filings, and financial metrics.
 
 import json
 import sqlite3
-from collections.abc import Generator
+import time
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +19,57 @@ from backend.utils.logger import get_logger
 from config.settings import BASE_DIR, Settings, get_settings
 
 logger = get_logger("storage")
+
+SCHEMA_VERSION = 1
+SUPPORTED_SCHEMA_VERSIONS: frozenset[int] = frozenset({SCHEMA_VERSION})
+# Explicit registry of supported older-version -> current-version migration callables.
+# Any older version not present here is strictly rejected as incompatible (fail-closed).
+SUPPORTED_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {}
+
+REQUIRED_CORE_TABLES = (
+    "companies",
+    "filings",
+    "financial_observations",
+    "financial_calculations",
+    "research_answers",
+    "verification_runs",
+    "answer_claims",
+    "claim_verification_results",
+    "verification_issues",
+    "agent_workflows",
+    "agent_execution_events",
+    "research_plans",
+    "financial_research_reports",
+    "report_sections",
+    "report_references",
+    "evaluation_runs",
+    "evaluation_case_results",
+    "evaluation_metrics",
+    "evaluation_issues",
+    "schema_migrations",
+)
+
+
+class DatabaseNotFoundError(FileNotFoundError):
+    """Raised when attempting read-only inspection on a nonexistent SQLite database file."""
+
+
+class DatabaseLockError(sqlite3.OperationalError):
+    """Raised when SQLite lock contention persists beyond configured busy timeout and retries."""
+
+
+class DatabaseCorruptionError(sqlite3.DatabaseError):
+    """Raised when SQLite reports database corruption or fails integrity checks."""
+
+
+class DatabaseSchemaCompatibilityError(DatabaseCorruptionError):
+    """Raised when SQLite schema version or migration metadata is missing, unsupported, or invalid."""
+
+
+def _build_readonly_sqlite_uri(db_path: str | Path) -> str:
+    """Construct a properly escaped SQLite read-only URI for local file paths."""
+    resolved = Path(db_path).resolve()
+    return f"{resolved.as_uri()}?mode=ro"
 
 
 def get_db_file_path(settings: Settings | None = None) -> str:
@@ -49,7 +101,11 @@ class Database:
     """Manages SQLite connections, schema initialization, and transactional data operations."""
 
     def __init__(
-        self, db_path: str | None = None, settings: Settings | None = None
+        self,
+        db_path: str | None = None,
+        settings: Settings | None = None,
+        *,
+        initialize_schema: bool = True,
     ) -> None:
         self.settings = settings or get_settings()
         self.db_path = db_path or get_db_file_path(self.settings)
@@ -58,11 +114,12 @@ class Database:
             self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
             self._memory_conn.row_factory = sqlite3.Row
             self._memory_conn.execute("PRAGMA foreign_keys = ON;")
-        self.init_db()
+        if initialize_schema:
+            self.init_db()
 
     @contextmanager
     def connection(self) -> Generator[sqlite3.Connection, None, None]:
-        """Provide a contextual connection with foreign keys enabled, WAL mode, and busy timeout."""
+        """Provide a contextual connection with foreign keys enabled, WAL mode, lock retries, and busy timeout."""
         if self._memory_conn is not None:
             try:
                 yield self._memory_conn
@@ -72,28 +129,430 @@ class Database:
                 raise
         else:
             busy_timeout = getattr(self.settings, "DATABASE_BUSY_TIMEOUT_MS", 30000)
-            conn = sqlite3.connect(self.db_path, timeout=busy_timeout / 1000.0)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON;")
-            if self.db_path != ":memory:" and getattr(
-                self.settings, "DATABASE_WAL_MODE", True
-            ):
-                conn.execute("PRAGMA journal_mode = WAL;")
-                conn.execute("PRAGMA synchronous = NORMAL;")
-                conn.execute(f"PRAGMA busy_timeout = {busy_timeout};")
+            max_retries = 3
+            conn: sqlite3.Connection | None = None
+            last_exc: Exception | None = None
+
+            for attempt in range(max_retries):
+                try:
+                    conn = sqlite3.connect(
+                        self.db_path,
+                        timeout=busy_timeout / 1000.0,
+                        check_same_thread=False,
+                    )
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA foreign_keys = ON;")
+                    conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout)};")
+                    if getattr(self.settings, "DATABASE_WAL_MODE", True):
+                        conn.execute("PRAGMA journal_mode = WAL;")
+                        conn.execute("PRAGMA synchronous = NORMAL;")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    last_exc = exc
+                    if "locked" in str(exc).lower() and attempt < max_retries - 1:
+                        time.sleep(0.05 * (2**attempt))
+                        continue
+                    logger.error(
+                        "SQLite operational/lock error connecting to %s: %s",
+                        self.db_path,
+                        exc,
+                    )
+                    if "locked" in str(exc).lower():
+                        raise DatabaseLockError(
+                            f"Database '{self.db_path}' is locked after {max_retries} attempts: {exc}"
+                        ) from exc
+                    raise
+                except sqlite3.DatabaseError as exc:
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    logger.error(
+                        "SQLite database error opening %s: %s", self.db_path, exc
+                    )
+                    raise DatabaseCorruptionError(
+                        f"Database '{self.db_path}' appears corrupted or unreadable: {exc}"
+                    ) from exc
+                except Exception:
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    raise
+
+            if conn is None:
+                raise DatabaseLockError(
+                    f"Unable to acquire SQLite connection to '{self.db_path}': {last_exc}"
+                )
+
             try:
                 yield conn
                 conn.commit()
+            except sqlite3.OperationalError as exc:
+                conn.rollback()
+                if "locked" in str(exc).lower():
+                    logger.error("SQLite transaction lock error on %s: %s", self.db_path, exc)
+                    raise DatabaseLockError(str(exc)) from exc
+                raise
+            except DatabaseSchemaCompatibilityError:
+                conn.rollback()
+                raise
+            except sqlite3.DatabaseError as exc:
+                conn.rollback()
+                logger.error("SQLite database error during transaction on %s: %s", self.db_path, exc)
+                raise DatabaseCorruptionError(str(exc)) from exc
             except Exception:
                 conn.rollback()
                 raise
             finally:
                 conn.close()
 
+    @contextmanager
+    def read_only_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        """Provide a strictly read-only SQLite connection (URI mode=ro, no WAL pragma, no writes).
+
+        Never creates missing files, never alters journal mode, and enforces PRAGMA query_only=ON.
+        """
+        if self._memory_conn is not None:
+            self._memory_conn.execute("PRAGMA query_only = ON;")
+            try:
+                yield self._memory_conn
+            finally:
+                try:
+                    self._memory_conn.execute("PRAGMA query_only = OFF;")
+                except sqlite3.DatabaseError:
+                    pass
+            return
+
+        if self.db_path == ":memory:":
+            raise DatabaseNotFoundError("In-memory database connection is not initialized.")
+
+        db_file = Path(self.db_path)
+        if not db_file.exists():
+            raise DatabaseNotFoundError(
+                f"SQLite database file does not exist: '{db_file.name}'"
+            )
+        if db_file.is_dir():
+            raise DatabaseCorruptionError(
+                f"SQLite database path points to a directory: '{db_file.name}'"
+            )
+
+        busy_timeout = getattr(self.settings, "DATABASE_BUSY_TIMEOUT_MS", 30000)
+        readonly_uri = _build_readonly_sqlite_uri(db_file)
+        max_retries = 3
+        conn: sqlite3.Connection | None = None
+        last_exc: Exception | None = None
+
+        for attempt in range(max_retries):
+            try:
+                conn = sqlite3.connect(
+                    readonly_uri,
+                    uri=True,
+                    timeout=busy_timeout / 1000.0,
+                    check_same_thread=False,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout)};")
+                conn.execute("PRAGMA query_only = ON;")
+                break
+            except sqlite3.OperationalError as exc:
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                last_exc = exc
+                msg = str(exc).lower()
+                if "unable to open" in msg or not db_file.exists():
+                    raise DatabaseNotFoundError(
+                        f"SQLite database file could not be opened: '{db_file.name}'"
+                    ) from exc
+                if "locked" in msg and attempt < max_retries - 1:
+                    time.sleep(0.05 * (2**attempt))
+                    continue
+                if "locked" in msg:
+                    raise DatabaseLockError(
+                        f"Database '{db_file.name}' is locked during read-only inspection after {max_retries} attempts: {exc}"
+                    ) from exc
+                raise DatabaseCorruptionError(
+                    f"Database '{db_file.name}' could not be inspected in read-only mode: {exc}"
+                ) from exc
+            except sqlite3.DatabaseError as exc:
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                raise DatabaseCorruptionError(
+                    f"Database '{db_file.name}' appears corrupted or unreadable: {exc}"
+                ) from exc
+            except Exception:
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                raise
+
+        if conn is None:
+            raise DatabaseLockError(
+                f"Unable to acquire read-only SQLite connection to '{db_file.name}': {last_exc}"
+            )
+
+        try:
+            yield conn
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc).lower():
+                raise DatabaseLockError(str(exc)) from exc
+            raise
+        except DatabaseSchemaCompatibilityError:
+            raise
+        except sqlite3.DatabaseError as exc:
+            raise DatabaseCorruptionError(str(exc)) from exc
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _inspect_schema_migrations(cur: sqlite3.Cursor) -> dict[str, Any]:
+        """Inspect schema_migrations table strictly and read-only without mutating the database."""
+        existing_tables = {
+            row[0]
+            for row in cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            ).fetchall()
+        }
+        if "schema_migrations" not in existing_tables:
+            return {
+                "compatible": False,
+                "schema_version": None,
+                "status": "missing_migrations_table",
+                "error": "Required migration metadata table 'schema_migrations' is missing.",
+            }
+
+        try:
+            cols = {
+                row[1]
+                for row in cur.execute("PRAGMA table_info(schema_migrations);").fetchall()
+            }
+            if "version" not in cols:
+                return {
+                    "compatible": False,
+                    "schema_version": None,
+                    "status": "invalid_migration_metadata",
+                    "error": "Migration table 'schema_migrations' lacks required 'version' column.",
+                }
+            rows = cur.execute(
+                "SELECT version FROM schema_migrations ORDER BY rowid ASC;"
+            ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            return {
+                "compatible": False,
+                "schema_version": None,
+                "status": "unreadable_migration_metadata",
+                "error": f"Failed to read 'schema_migrations': {exc}",
+            }
+
+        if not rows:
+            return {
+                "compatible": False,
+                "schema_version": None,
+                "status": "empty_migrations_table",
+                "error": "Migration table 'schema_migrations' contains no applied versions.",
+            }
+
+        versions: list[int] = []
+        for row in rows:
+            raw_ver = row[0]
+            if type(raw_ver) is not int or raw_ver < 1:
+                return {
+                    "compatible": False,
+                    "schema_version": None,
+                    "status": "invalid_migration_version",
+                    "error": f"Invalid schema migration version value detected: {raw_ver!r}. Expected positive integer.",
+                }
+            versions.append(raw_ver)
+
+        current_ver = max(versions)
+        if current_ver > SCHEMA_VERSION:
+            return {
+                "compatible": False,
+                "schema_version": current_ver,
+                "status": "newer_unsupported_version",
+                "error": (
+                    f"Database schema version v{current_ver} is newer than supported "
+                    f"application schema v{SCHEMA_VERSION}; upgrade the application."
+                ),
+            }
+
+        if current_ver in SUPPORTED_SCHEMA_VERSIONS:
+            return {
+                "compatible": True,
+                "schema_version": current_ver,
+                "status": "compatible",
+                "error": None,
+            }
+
+        if current_ver in SUPPORTED_MIGRATIONS:
+            return {
+                "compatible": False,
+                "schema_version": current_ver,
+                "status": "migration_required",
+                "migratable": True,
+                "error": (
+                    f"Database schema version v{current_ver} requires migration to v{SCHEMA_VERSION}."
+                ),
+            }
+
+        return {
+            "compatible": False,
+            "schema_version": current_ver,
+            "status": "older_unsupported_version",
+            "error": (
+                f"Database schema version v{current_ver} is an unsupported older version "
+                f"(no migration available to v{SCHEMA_VERSION})."
+            ),
+        }
+
+    def _inspect_existing_database_readonly(self) -> dict[str, Any]:
+        """Inspect an existing SQLite database using read_only_connection() without modifying disk state."""
+        db_label = ":memory:" if self.db_path == ":memory:" else Path(self.db_path).name
+        with self.read_only_connection() as conn:
+            cur = conn.cursor()
+            quick_res = cur.execute("PRAGMA quick_check(1);").fetchone()
+            integrity_str = str(quick_res[0]) if quick_res else "unknown"
+            integrity_ok = integrity_str.lower() == "ok"
+            if not integrity_ok:
+                return {
+                    "ok": False,
+                    "integrity": integrity_str,
+                    "schema_compatible": False,
+                    "schema_version": None,
+                    "supported_schema_version": SCHEMA_VERSION,
+                    "compatibility_status": "corrupt_database",
+                    "tables_count": 0,
+                    "missing_tables": list(REQUIRED_CORE_TABLES),
+                    "error": f"SQLite quick_check failed for '{db_label}': {integrity_str}",
+                    "_user_tables_count": 0,
+                    "_mig_audit": {
+                        "compatible": False,
+                        "schema_version": None,
+                        "status": "corrupt_database",
+                        "error": f"SQLite quick_check failed for '{db_label}': {integrity_str}",
+                    },
+                }
+
+            existing_tables = {
+                row[0]
+                for row in cur.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table';"
+                ).fetchall()
+            }
+            user_tables = {t for t in existing_tables if not t.startswith("sqlite_")}
+            missing_tables = [
+                t for t in REQUIRED_CORE_TABLES if t not in existing_tables
+            ]
+            mig_audit = self._inspect_schema_migrations(cur)
+            schema_version = mig_audit["schema_version"]
+            tables_ok = len(missing_tables) == 0
+            version_ok = bool(mig_audit["compatible"])
+            is_ok = integrity_ok and tables_ok and version_ok
+
+            if not version_ok:
+                compat_status = mig_audit["status"]
+                err_msg = str(mig_audit["error"])
+            elif not tables_ok:
+                compat_status = "missing_required_tables"
+                err_msg = (
+                    f"Missing required core tables in '{db_label}': {missing_tables}"
+                )
+            else:
+                compat_status = "compatible"
+                err_msg = None
+
+            return {
+                "ok": is_ok,
+                "integrity": integrity_str,
+                "schema_compatible": version_ok and tables_ok,
+                "schema_version": schema_version,
+                "supported_schema_version": SCHEMA_VERSION,
+                "compatibility_status": compat_status,
+                "tables_count": len(existing_tables),
+                "missing_tables": missing_tables,
+                "error": err_msg,
+                "_user_tables_count": len(user_tables),
+                "_mig_audit": mig_audit,
+            }
+
+    def _run_readonly_preflight(self) -> None:
+        """Fail closed in read-only mode before opening any writable SQLite connection."""
+        if self._memory_conn is not None or self.db_path == ":memory:":
+            return
+        db_file = Path(self.db_path)
+        if not db_file.exists():
+            return
+
+        preflight = self._inspect_existing_database_readonly()
+        if str(preflight["integrity"]).lower() != "ok":
+            raise DatabaseCorruptionError(
+                preflight["error"] or f"SQLite integrity check failed for '{db_file.name}'"
+            )
+
+        if preflight["_user_tables_count"] == 0:
+            # Valid empty SQLite container (0 tables) can be initialized safely.
+            return
+
+        mig_audit = preflight["_mig_audit"]
+        if mig_audit["status"] == "migration_required" and mig_audit.get("migratable"):
+            return
+        if not mig_audit["compatible"]:
+            raise DatabaseSchemaCompatibilityError(
+                f"Refusing to initialize incompatible existing database: {mig_audit['error']}"
+            )
+        if preflight["missing_tables"]:
+            raise DatabaseSchemaCompatibilityError(
+                "Refusing to initialize existing database with missing required tables: "
+                + ", ".join(preflight["missing_tables"])
+            )
+
     def init_db(self) -> None:
-        """Create necessary database tables and performance indexes if not present."""
+        """Create necessary database tables and performance indexes if not present.
+
+        For existing on-disk databases, validates SQLite integrity, schema compatibility,
+        migration metadata, and required tables via read-only preflight before opening
+        any writable connection.
+        """
+        self._run_readonly_preflight()
+
         with self.connection() as conn:
             cursor = conn.cursor()
+
+            # Check existing non-internal tables before creating/mutating anything
+            preexisting_tables = {
+                row[0]
+                for row in cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+                ).fetchall()
+            }
+            if preexisting_tables:
+                mig_audit = self._inspect_schema_migrations(cursor)
+                if mig_audit["status"] == "migration_required" and mig_audit.get("migratable"):
+                    from_ver = int(mig_audit["schema_version"])
+                    logger.info(
+                        "Applying supported SQLite schema migration v%d -> v%d...",
+                        from_ver,
+                        SCHEMA_VERSION,
+                    )
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN")
+                    SUPPORTED_MIGRATIONS[from_ver](conn)
+                elif not mig_audit["compatible"]:
+                    raise DatabaseSchemaCompatibilityError(
+                        f"Refusing to initialize incompatible existing database: {mig_audit['error']}"
+                    )
+                else:
+                    missing_core = [
+                        t for t in REQUIRED_CORE_TABLES if t not in preexisting_tables
+                    ]
+                    if missing_core:
+                        raise DatabaseSchemaCompatibilityError(
+                            "Refusing to initialize existing database with missing required tables: "
+                            + ", ".join(missing_core)
+                        )
 
             # 1. Companies Table
             cursor.execute(
@@ -182,6 +641,70 @@ class Database:
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_obs_fy ON financial_observations (fiscal_year);"
             )
+
+            # Ensure financial_observations table has period_type unique constraint for legacy databases
+            table_sql = cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='financial_observations'"
+            ).fetchone()
+            if table_sql and "filing_type, period_start" in table_sql[0]:
+                cursor.execute(
+                    "ALTER TABLE financial_observations RENAME TO _legacy_fin_obs;"
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE financial_observations (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        cik TEXT NOT NULL,
+                        ticker TEXT NOT NULL,
+                        company_name TEXT NOT NULL,
+                        metric_name TEXT NOT NULL,
+                        statement_type TEXT NOT NULL,
+                        original_tag TEXT NOT NULL,
+                        numeric_value REAL NOT NULL,
+                        unit TEXT NOT NULL,
+                        period_start TEXT NOT NULL DEFAULT '',
+                        period_end TEXT NOT NULL,
+                        duration_days INTEGER,
+                        period_type TEXT NOT NULL,
+                        fiscal_year INTEGER,
+                        fiscal_period TEXT,
+                        filing_date TEXT NOT NULL,
+                        filing_type TEXT NOT NULL,
+                        accession_number TEXT NOT NULL,
+                        source_url TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY (cik) REFERENCES companies (cik) ON DELETE CASCADE,
+                        UNIQUE(cik, metric_name, period_end, period_type, period_start)
+                    );
+                    """
+                )
+                cursor.execute(
+                    """
+                    INSERT OR IGNORE INTO financial_observations (
+                        id, cik, ticker, company_name, metric_name, statement_type,
+                        original_tag, numeric_value, unit, period_start, period_end,
+                        duration_days, period_type, fiscal_year, fiscal_period,
+                        filing_date, filing_type, accession_number, source_url, created_at
+                    ) SELECT id, cik, ticker, company_name, metric_name, statement_type,
+                        original_tag, numeric_value, unit, period_start, period_end,
+                        duration_days, period_type, fiscal_year, fiscal_period,
+                        filing_date, filing_type, accession_number, source_url, created_at
+                    FROM _legacy_fin_obs;
+                    """
+                )
+                cursor.execute("DROP TABLE _legacy_fin_obs;")
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_obs_cik_metric ON financial_observations (cik, metric_name);"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_obs_ticker ON financial_observations (ticker);"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_obs_period_end ON financial_observations (period_end);"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_obs_fy ON financial_observations (fiscal_year);"
+                )
 
             # 4. Financial Calculations Table
             cursor.execute(
@@ -486,6 +1009,7 @@ class Database:
                     report_id TEXT NOT NULL,
                     ref_type TEXT NOT NULL,
                     citation_id TEXT NOT NULL,
+                    chunk_id TEXT,
                     filing_name TEXT,
                     form_type TEXT,
                     filing_date TEXT,
@@ -500,6 +1024,9 @@ class Database:
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_ref_report_id ON report_references (report_id);"
             )
+            ref_cols = [c[1] for c in cursor.execute("PRAGMA table_info(report_references);").fetchall()]
+            if "chunk_id" not in ref_cols:
+                cursor.execute("ALTER TABLE report_references ADD COLUMN chunk_id TEXT;")
 
             # 16. Evaluation Runs Table (Session 12)
             cursor.execute(
@@ -597,7 +1124,214 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_ei_run_id ON evaluation_issues (run_id);"
             )
 
+            # Historical Audit Integrity Reconciliations (Session 18.1.1)
+            # 1. Reconcile historical answer_claims where outcome was 'not_verifiable' but is_verifiable was stored as 1
+            cursor.execute(
+                """
+                UPDATE answer_claims
+                SET is_verifiable = 0
+                WHERE is_verifiable = 1 AND claim_id IN (
+                    SELECT claim_id FROM claim_verification_results WHERE outcome = 'not_verifiable'
+                );
+                """
+            )
+            # 2. Reconcile citation_ids_json in answer_claims where citation_ids_json was '[]' but supporting_evidence_json exists
+            cursor.execute(
+                """
+                UPDATE answer_claims
+                SET citation_ids_json = (
+                    SELECT cvr.supporting_evidence_json
+                    FROM claim_verification_results cvr
+                    JOIN verification_runs vr ON cvr.run_id = vr.run_id
+                    WHERE vr.answer_id = answer_claims.answer_id
+                      AND cvr.claim_id = answer_claims.claim_id
+                      AND cvr.supporting_evidence_json IS NOT NULL
+                      AND cvr.supporting_evidence_json != '[]'
+                    LIMIT 1
+                )
+                WHERE citation_ids_json = '[]'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM claim_verification_results cvr
+                    JOIN verification_runs vr ON cvr.run_id = vr.run_id
+                    WHERE vr.answer_id = answer_claims.answer_id
+                      AND cvr.claim_id = answer_claims.claim_id
+                      AND cvr.supporting_evidence_json IS NOT NULL
+                      AND cvr.supporting_evidence_json != '[]'
+                  );
+                """
+            )
+            # 3. Reconcile total_calculations_cited and total_evidence_cited in financial_research_reports
+            cursor.execute(
+                """
+                UPDATE financial_research_reports
+                SET
+                    total_calculations_cited = (
+                        SELECT COUNT(*) FROM report_references
+                        WHERE report_references.report_id = financial_research_reports.report_id
+                        AND report_references.ref_type = 'calculation_receipt'
+                    ),
+                    total_evidence_cited = (
+                        SELECT COUNT(*) FROM report_references
+                        WHERE report_references.report_id = financial_research_reports.report_id
+                        AND report_references.ref_type != 'calculation_receipt'
+                    )
+                WHERE total_calculations_cited = 0 AND report_id IN (
+                    SELECT report_id FROM report_references WHERE ref_type = 'calculation_receipt'
+                );
+                """
+            )
+            # 4. Reconcile historical answer_claims where claim_type was default 'general_fact' but contains comparison triggers
+            cursor.execute(
+                """
+                UPDATE answer_claims
+                SET claim_type = 'historical_comparison'
+                WHERE claim_type = 'general_fact'
+                  AND (
+                      claim_text LIKE '%across periods%'
+                      OR claim_text LIKE '%across comparative%'
+                      OR claim_text LIKE '%net shift%'
+                      OR claim_text LIKE '%demonstrated mixed volatility%'
+                      OR claim_text LIKE '%compared to%'
+                      OR claim_text LIKE '%compared with%'
+                      OR claim_text LIKE '%year-over-year%'
+                      OR claim_text LIKE '%yoy%'
+                      OR claim_text LIKE '%multi-period%'
+                      OR claim_text LIKE '%longitudinal%'
+                      OR (
+                          (claim_text LIKE '%accelerated%' OR claim_text LIKE '%decelerated%')
+                          AND (
+                              claim_text LIKE '%growth%'
+                              OR claim_text LIKE '%revenue%'
+                              OR claim_text LIKE '%expansion%'
+                              OR claim_text LIKE '%margin%'
+                              OR claim_text LIKE '%period%'
+                              OR claim_text LIKE '%fiscal%'
+                              OR claim_text LIKE '%comparative%'
+                          )
+                          AND NOT (claim_text LIKE '%debt%' AND (claim_text LIKE '%repay%' OR claim_text LIKE '%due%'))
+                          AND NOT (claim_text LIKE '%accelerated production%' AND claim_text NOT LIKE '%FY%')
+                      )
+                  );
+                """
+            )
+
+            # Revert any previously misclassified legal debt or generic operational acceleration claims
+            cursor.execute(
+                """
+                UPDATE answer_claims
+                SET claim_type = 'general_fact'
+                WHERE claim_type = 'historical_comparison'
+                  AND (
+                      (claim_text LIKE '%debt%accelerated%' OR (claim_text LIKE '%debt%' AND (claim_text LIKE '%repay%' OR claim_text LIKE '%due%')))
+                      OR (claim_text LIKE '%accelerated production%' AND claim_text NOT LIKE '%FY%' AND claim_text NOT LIKE '%compared%')
+                  );
+                """
+            )
+
+            # 5. Reconcile historical fiscal_year metadata in financial_calculations (Session 18.1.4.2)
+            # Reconciles stored fiscal_year against authoritative observation period_end date
+            cursor.execute(
+                """
+                UPDATE financial_calculations
+                SET fiscal_year = CAST(SUBSTR(period_end, 1, 4) AS INTEGER)
+                WHERE period_end IS NOT NULL
+                  AND length(period_end) >= 4
+                  AND (period_type = 'annual' OR fiscal_period = 'FY')
+                  AND fiscal_year != CAST(SUBSTR(period_end, 1, 4) AS INTEGER);
+                """
+            )
+
+            # 20. Schema Migrations Tracking Table (Session 19)
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    description TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );
+                """
+            )
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO schema_migrations (version, description, applied_at)
+                VALUES (?, ?, ?);
+                """,
+                (
+                    SCHEMA_VERSION,
+                    "Core Finova AI financial, verification, orchestration, and evaluation schema",
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+
+            post_tables = {
+                row[0]
+                for row in cursor.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table';"
+                ).fetchall()
+            }
+            post_missing = [t for t in REQUIRED_CORE_TABLES if t not in post_tables]
+            if post_missing:
+                raise DatabaseSchemaCompatibilityError(
+                    "Database initialization did not produce required core tables: "
+                    + ", ".join(post_missing)
+                )
+            post_mig = self._inspect_schema_migrations(cursor)
+            if not post_mig["compatible"]:
+                raise DatabaseSchemaCompatibilityError(
+                    f"Database schema compatibility post-check failed: {post_mig['error']}"
+                )
+
         logger.info("Database initialized successfully at: %s", self.db_path)
+
+    def check_integrity(self) -> dict[str, Any]:
+        """Validate SQLite database connectivity, quick integrity, table completeness, and schema version.
+
+        Strictly read-only: uses URI mode=ro (never opens writable, never sets WAL mode,
+        never creates missing files, and never mutates, upgrades, or deletes databases).
+        """
+        db_label = ":memory:" if self.db_path == ":memory:" else Path(self.db_path).name
+        try:
+            diag = self._inspect_existing_database_readonly()
+            return {k: v for k, v in diag.items() if not k.startswith("_")}
+        except DatabaseNotFoundError:
+            return {
+                "ok": False,
+                "integrity": "missing",
+                "schema_compatible": False,
+                "schema_version": None,
+                "supported_schema_version": SCHEMA_VERSION,
+                "compatibility_status": "missing_database",
+                "tables_count": 0,
+                "missing_tables": list(REQUIRED_CORE_TABLES),
+                "error": f"Database file '{db_label}' does not exist.",
+            }
+        except DatabaseLockError as exc:
+            logger.error("Database integrity check locked for %s: %s", db_label, exc)
+            return {
+                "ok": False,
+                "integrity": "locked",
+                "schema_compatible": False,
+                "schema_version": None,
+                "supported_schema_version": SCHEMA_VERSION,
+                "compatibility_status": "locked",
+                "tables_count": 0,
+                "missing_tables": list(REQUIRED_CORE_TABLES),
+                "error": f"Database '{db_label}' is locked during read-only inspection.",
+            }
+        except Exception as exc:
+            logger.error("Database integrity check failed for %s: %s", db_label, exc)
+            return {
+                "ok": False,
+                "integrity": "error",
+                "schema_compatible": False,
+                "schema_version": None,
+                "supported_schema_version": SCHEMA_VERSION,
+                "compatibility_status": "corrupt_database",
+                "tables_count": 0,
+                "missing_tables": list(REQUIRED_CORE_TABLES),
+                "error": f"Database check failed for '{db_label}': {type(exc).__name__}",
+            }
 
     def save_company(self, company_data: dict[str, Any]) -> None:
         """Upsert company identity and metadata record."""
@@ -902,8 +1636,15 @@ class Database:
                     calculation_status, unavailable_reason, input_observations_json,
                     warnings_json, calculated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(cik, metric_name, period_end, period_type, period_start) DO UPDATE SET
+                ON CONFLICT(calculation_id) DO UPDATE SET
+                    period_start = excluded.period_start,
+                    period_end = excluded.period_end,
+                    fiscal_year = excluded.fiscal_year,
+                    fiscal_period = excluded.fiscal_period,
                     calculated_value = excluded.calculated_value,
+                    unit = excluded.unit,
+                    formula_name = excluded.formula_name,
+                    formula_expression = excluded.formula_expression,
                     calculation_status = excluded.calculation_status,
                     unavailable_reason = excluded.unavailable_reason,
                     input_observations_json = excluded.input_observations_json,
@@ -1164,6 +1905,38 @@ class Database:
                     )
 
                 # Insert/update answer_claims
+                is_v_val = (
+                    0
+                    if outcome_val == "not_verifiable"
+                    or not cr.get("is_verifiable", True)
+                    else 1
+                )
+                cits = cr.get("citation_ids")
+                if cits is None:
+                    cits = cr.get("supporting_evidence_ids", [])
+
+                raw_claim_type = cr.get("claim_type", "general_fact")
+                if hasattr(raw_claim_type, "value"):
+                    claim_type_str = raw_claim_type.value
+                elif raw_claim_type:
+                    ct_s = str(raw_claim_type)
+                    claim_type_str = (
+                        ct_s.split(".")[-1].lower() if "." in ct_s else ct_s.lower()
+                    )
+                else:
+                    claim_type_str = "general_fact"
+
+                raw_nums = cr.get("numeric_values", [])
+                if hasattr(raw_nums, "model_dump"):
+                    serialized_nums = raw_nums.model_dump()
+                elif isinstance(raw_nums, list):
+                    serialized_nums = [
+                        nv.model_dump() if hasattr(nv, "model_dump") else nv
+                        for nv in raw_nums
+                    ]
+                else:
+                    serialized_nums = []
+
                 conn.execute(
                     """
                     INSERT INTO answer_claims (
@@ -1175,18 +1948,21 @@ class Database:
                         claim_text = excluded.claim_text,
                         claim_type = excluded.claim_type,
                         numeric_values_json = excluded.numeric_values_json,
-                        citation_ids_json = excluded.citation_ids_json;
+                        mentioned_company = excluded.mentioned_company,
+                        mentioned_period = excluded.mentioned_period,
+                        citation_ids_json = excluded.citation_ids_json,
+                        is_verifiable = excluded.is_verifiable;
                     """,
                     (
                         claim_id,
                         answer_id,
                         cr.get("claim_text", ""),
-                        str(cr.get("claim_type", "general_fact")),
-                        json.dumps(cr.get("numeric_values", [])),
+                        claim_type_str,
+                        json.dumps(serialized_nums),
                         cr.get("mentioned_company"),
                         cr.get("mentioned_period"),
-                        json.dumps(cr.get("citation_ids", [])),
-                        1 if cr.get("is_verifiable", True) else 0,
+                        json.dumps(cits),
+                        is_v_val,
                         now_iso,
                     ),
                 )
@@ -1553,7 +2329,13 @@ class Database:
         sections: list[dict[str, Any]] | None = None,
         references: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Persist a complete financial research report with sections and references."""
+        """Persist a complete financial research report with sections and references atomically."""
+        for required_key in ("report_id", "request_id", "company_name", "title"):
+            if not report_data.get(required_key):
+                raise ValueError(
+                    f"Cannot save research report: missing required field '{required_key}'."
+                )
+
         now_iso = datetime.now(UTC).isoformat()
         if sections is None:
             sections = report_data.get("sections")
@@ -1561,11 +2343,30 @@ class Database:
             references = report_data.get("references")
 
         total_sec = len(sections) if sections else report_data.get("total_sections", 0)
-        total_ev = (
-            len(references)
-            if references
-            else report_data.get("total_evidence_cited", 0)
-        )
+        if references:
+            total_calc = sum(
+                1
+                for r in references
+                if (
+                    r.get("ref_type")
+                    if isinstance(r, dict)
+                    else getattr(r, "ref_type", None)
+                )
+                == "calculation_receipt"
+            )
+            total_ev = sum(
+                1
+                for r in references
+                if (
+                    r.get("ref_type")
+                    if isinstance(r, dict)
+                    else getattr(r, "ref_type", None)
+                )
+                != "calculation_receipt"
+            )
+        else:
+            total_ev = report_data.get("total_evidence_cited", 0)
+            total_calc = report_data.get("total_calculations_cited", 0)
 
         with self.connection() as conn:
             conn.execute(
@@ -1603,7 +2404,7 @@ class Database:
                     report_data.get("html_content"),
                     total_sec,
                     total_ev,
-                    report_data.get("total_calculations_cited", 0),
+                    total_calc,
                     report_data.get("created_at", now_iso),
                     report_data.get("updated_at", now_iso),
                 ),
@@ -1648,11 +2449,12 @@ class Database:
                     conn.execute(
                         """
                         INSERT INTO report_references (
-                            reference_id, report_id, ref_type, citation_id, filing_name,
-                            form_type, filing_date, reporting_period, accession_number,
-                            sec_url, description
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            reference_id, report_id, ref_type, citation_id, chunk_id,
+                            filing_name, form_type, filing_date, reporting_period,
+                            accession_number, sec_url, description
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(reference_id) DO UPDATE SET
+                            chunk_id = excluded.chunk_id,
                             filing_name = excluded.filing_name,
                             form_type = excluded.form_type,
                             filing_date = excluded.filing_date,
@@ -1666,6 +2468,7 @@ class Database:
                             report_data["report_id"],
                             r["ref_type"],
                             r["citation_id"],
+                            r.get("chunk_id"),
                             r.get("filing_name"),
                             r.get("form_type"),
                             r.get("filing_date"),
@@ -2085,3 +2888,11 @@ class Database:
                 (run_id.strip(),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+
+def init_db(
+    db_path: str | None = None,
+    settings: Settings | None = None,
+) -> Database:
+    """Initialize SQLite schema and return a ready Database instance."""
+    return Database(db_path=db_path, settings=settings)

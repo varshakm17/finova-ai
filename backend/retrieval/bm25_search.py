@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -295,14 +296,15 @@ class BM25Index:
         meta_path = out_dir / "bm25_meta.json"
 
         try:
-            with open(ids_path, "w", encoding="utf-8") as f:
-                json.dump(self._chunk_ids, f, indent=2)
+            def _atomic_dump(path: Path, obj: Any, indent: int | None = 2) -> None:
+                tmp_path = path.with_name(f".{path.name}.tmp")
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(obj, f, indent=indent)
+                os.replace(tmp_path, path)
 
-            with open(corpus_path, "w", encoding="utf-8") as f:
-                json.dump(self._tokenized_corpus, f)
-
-            with open(hashes_path, "w", encoding="utf-8") as f:
-                json.dump(self._content_hashes, f, indent=2)
+            _atomic_dump(ids_path, self._chunk_ids, indent=2)
+            _atomic_dump(corpus_path, self._tokenized_corpus, indent=None)
+            _atomic_dump(hashes_path, self._content_hashes, indent=2)
 
             total_tokens = sum(len(doc) for doc in self._tokenized_corpus)
             avgdl = total_tokens / max(1, len(self._tokenized_corpus))
@@ -317,8 +319,7 @@ class BM25Index:
                 "updated_at": self._updated_at
                 or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
-            with open(meta_path, "w", encoding="utf-8") as f:
-                json.dump(meta, f, indent=2)
+            _atomic_dump(meta_path, meta, indent=2)
 
             logger.info(
                 "Persisted BM25 index (%d chunks) to %s", len(self._chunk_ids), out_dir
@@ -328,23 +329,130 @@ class BM25Index:
             logger.error("Failed to persist BM25 index: %s", exc)
             return False
 
-    def load(self, source_dir: Path | str | None = None) -> bool:
-        """Load persistent BM25 index components and rebuild BM25Okapi runtime object.
-
-        Args:
-            source_dir: Optional source directory.
-
-        Returns:
-            bool: True if successfully loaded, False otherwise.
-        """
+    def validate_index_integrity(
+        self, source_dir: Path | str | None = None
+    ) -> dict[str, Any]:
+        """Inspect persisted BM25 files for completeness and tokenizer compatibility without modifying disk."""
         src_dir = Path(source_dir) if source_dir else self.index_dir
         ids_path = src_dir / "bm25_index_ids.json"
         corpus_path = src_dir / "bm25_tokenized_corpus.json"
         hashes_path = src_dir / "bm25_hashes.json"
         meta_path = src_dir / "bm25_meta.json"
 
-        if not ids_path.exists() or not corpus_path.exists():
+        has_ids = ids_path.exists()
+        has_corpus = corpus_path.exists()
+        if not has_ids and not has_corpus and not meta_path.exists():
+            return {
+                "status": "empty",
+                "valid": True,
+                "exists": False,
+                "total_chunks": 0,
+                "tokenizer_version": self.tokenizer.version,
+                "issues": [],
+            }
+
+        issues: list[str] = []
+        if not has_ids or not has_corpus:
+            issues.append(
+                f"Incomplete BM25 index files in '{src_dir}' "
+                f"(ids={has_ids}, corpus={has_corpus}). Explicit rebuild required."
+            )
+            return {
+                "status": "corrupt",
+                "valid": False,
+                "exists": True,
+                "total_chunks": 0,
+                "tokenizer_version": self.tokenizer.version,
+                "issues": issues,
+            }
+
+        incompatible = False
+        if meta_path.exists():
+            try:
+                with open(meta_path, encoding="utf-8") as f:
+                    meta = json.load(f)
+                if not isinstance(meta, dict):
+                    issues.append("bm25_meta.json is not a JSON object.")
+                elif (
+                    meta.get("tokenizer_version")
+                    and meta.get("tokenizer_version") != self.tokenizer.version
+                ):
+                    incompatible = True
+                    issues.append(
+                        f"BM25 tokenizer version '{meta.get('tokenizer_version')}' != '{self.tokenizer.version}'."
+                    )
+            except (json.JSONDecodeError, ValueError, OSError) as exc:
+                issues.append(f"Corrupt bm25_meta.json: {exc}")
+
+        try:
+            with open(ids_path, encoding="utf-8") as f:
+                loaded_ids = json.load(f)
+            with open(corpus_path, encoding="utf-8") as f:
+                loaded_corpus = json.load(f)
+            if hashes_path.exists():
+                with open(hashes_path, encoding="utf-8") as f:
+                    loaded_hashes = json.load(f)
+                if not isinstance(loaded_hashes, dict):
+                    issues.append("bm25_hashes.json is not a JSON object.")
+
+            if not isinstance(loaded_ids, list) or not isinstance(loaded_corpus, list):
+                issues.append("BM25 IDs and tokenized corpus must be JSON lists.")
+                loaded_ids = []
+            else:
+                if len(loaded_ids) != len(loaded_corpus):
+                    issues.append(
+                        f"BM25 IDs/corpus mismatch: {len(loaded_ids)} != {len(loaded_corpus)}."
+                    )
+                if len(loaded_ids) != len(set(loaded_ids)):
+                    issues.append("Duplicate chunk IDs detected in bm25_index_ids.json.")
+
+            if issues:
+                return {
+                    "status": "incompatible" if incompatible else "corrupt",
+                    "valid": False,
+                    "exists": True,
+                    "total_chunks": len(loaded_ids),
+                    "tokenizer_version": self.tokenizer.version,
+                    "issues": issues,
+                }
+            return {
+                "status": "valid",
+                "valid": True,
+                "exists": True,
+                "total_chunks": len(loaded_ids),
+                "tokenizer_version": self.tokenizer.version,
+                "issues": [],
+            }
+        except (json.JSONDecodeError, ValueError, OSError) as exc:
+            issues.append(f"Failed reading BM25 index files: {exc}")
+            return {
+                "status": "corrupt",
+                "valid": False,
+                "exists": True,
+                "total_chunks": 0,
+                "tokenizer_version": self.tokenizer.version,
+                "issues": issues,
+            }
+
+    def load(self, source_dir: Path | str | None = None) -> bool:
+        """Load persistent BM25 index components and rebuild BM25Okapi runtime object."""
+        src_dir = Path(source_dir) if source_dir else self.index_dir
+        integrity = self.validate_index_integrity(source_dir=src_dir)
+        if not integrity["exists"]:
             return False
+        if not integrity["valid"]:
+            logger.error(
+                "BM25 index integrity check failed (%s) at %s: %s",
+                integrity["status"],
+                src_dir,
+                "; ".join(integrity["issues"]),
+            )
+            return False
+
+        ids_path = src_dir / "bm25_index_ids.json"
+        corpus_path = src_dir / "bm25_tokenized_corpus.json"
+        hashes_path = src_dir / "bm25_hashes.json"
+        meta_path = src_dir / "bm25_meta.json"
 
         try:
             with open(ids_path, encoding="utf-8") as f:
@@ -437,7 +545,7 @@ class BM25SearchService:
             version=self.settings.BM25_TOKENIZER_VERSION
         )
         self.bm25_index = bm25_index or BM25Index(
-            index_dir=self.settings.BM25_INDEX_DIR,
+            index_dir=self.settings.resolve_path(self.settings.BM25_INDEX_DIR),
             tokenizer=self.tokenizer,
             k1=self.settings.BM25_K1,
             b=self.settings.BM25_B,
