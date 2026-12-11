@@ -12,8 +12,14 @@ import httpx
 import pandas as pd
 import streamlit as st
 
-from backend.data.storage import Database
 from config.settings import Settings
+from frontend.backend_client import is_remote_backend, resolve_backend_endpoints
+
+
+def _get_local_db():
+    from backend.data.storage import Database
+
+    return Database()
 
 
 def render_evaluation_view(backend_url: str, settings: Settings) -> None:
@@ -24,7 +30,9 @@ def render_evaluation_view(backend_url: str, settings: Settings) -> None:
         "Pure Financial Math, Anti-Hallucination Claim Verification, and Autonomous Multi-Section Briefs."
     )
 
-    db = Database()
+    endpoints = resolve_backend_endpoints(custom_url=backend_url, settings=settings)
+    remote_mode = is_remote_backend(endpoints)
+    db = None if remote_mode else _get_local_db()
 
     # Top Control Bar: Trigger Benchmarks
     with st.expander("▶️ Run Evaluation Benchmark Suite", expanded=False):
@@ -83,9 +91,49 @@ def render_evaluation_view(backend_url: str, settings: Settings) -> None:
                         st.success("Benchmark suite completed successfully!")
                         st.rerun()
                     else:
-                        st.warning(
-                            f"Backend API returned status {resp.status_code}. Running offline direct executor..."
+                        if remote_mode:
+                            st.error(
+                                f"Backend API returned HTTP {resp.status_code} while running evaluation suite."
+                            )
+                        else:
+                            st.warning(
+                                f"Backend API returned status {resp.status_code}. Running offline direct executor..."
+                            )
+                            from evaluation.run_evaluation import run_benchmarks
+
+                            if eval_scope == "real_sec":
+                                run_benchmarks(
+                                    eval_type="retrieval",
+                                    dataset="real_sec",
+                                    top_k=top_k_val,
+                                    retrieval_mode=ret_mode,
+                                    save_to_db=True,
+                                )
+                            elif eval_scope == "integration":
+                                run_benchmarks(
+                                    eval_type="integration",
+                                    top_k=top_k_val,
+                                    retrieval_mode=ret_mode,
+                                    save_to_db=True,
+                                )
+                            else:
+                                run_benchmarks(
+                                    eval_type=eval_scope,
+                                    top_k=top_k_val,
+                                    retrieval_mode=ret_mode,
+                                    save_to_db=True,
+                                )
+                            st.success(
+                                "Offline benchmark run finished and saved to SQLite!"
+                            )
+                            st.rerun()
+                except Exception as exc:
+                    if remote_mode:
+                        st.error(
+                            f"Could not reach remote backend evaluation endpoint: {exc}"
                         )
+                    else:
+                        # Fallback to direct offline execution
                         from evaluation.run_evaluation import run_benchmarks
 
                         if eval_scope == "real_sec":
@@ -110,46 +158,47 @@ def render_evaluation_view(backend_url: str, settings: Settings) -> None:
                                 retrieval_mode=ret_mode,
                                 save_to_db=True,
                             )
-                        st.success(
-                            "Offline benchmark run finished and saved to SQLite!"
-                        )
+                        st.success("Offline benchmark run finished and persisted!")
                         st.rerun()
-                except Exception:
-                    # Fallback to direct offline execution
-                    from evaluation.run_evaluation import run_benchmarks
 
-                    if eval_scope == "real_sec":
-                        run_benchmarks(
-                            eval_type="retrieval",
-                            dataset="real_sec",
-                            top_k=top_k_val,
-                            retrieval_mode=ret_mode,
-                            save_to_db=True,
-                        )
-                    elif eval_scope == "integration":
-                        run_benchmarks(
-                            eval_type="integration",
-                            top_k=top_k_val,
-                            retrieval_mode=ret_mode,
-                            save_to_db=True,
-                        )
-                    else:
-                        run_benchmarks(
-                            eval_type=eval_scope,
-                            top_k=top_k_val,
-                            retrieval_mode=ret_mode,
-                            save_to_db=True,
-                        )
-                    st.success("Offline benchmark run finished and persisted!")
-                    st.rerun()
+    # Load recent runs via backend API first; fall back to local DB only in unconfigured local dev
+    runs: list[dict] = []
+    api_runs_loaded = False
+    try:
+        r_resp = httpx.get(
+            endpoints.endpoint("/evaluations"),
+            params={"limit": 30},
+            timeout=10.0,
+        )
+        if r_resp.status_code == 200 and isinstance(r_resp.json(), list):
+            runs = r_resp.json()
+            api_runs_loaded = True
+    except Exception:
+        api_runs_loaded = False
 
-    # Load recent runs from SQLite
-    runs = db.list_evaluation_runs(limit=30)
+    if not api_runs_loaded:
+        if db is not None:
+            runs = db.list_evaluation_runs(limit=30)
+        else:
+            st.info(
+                "Evaluation history could not be fetched from the remote backend API right now."
+            )
+            return
+
     if not runs:
         st.info(
             "No benchmark evaluation runs recorded yet. Click 'Execute Suite' above to run the evaluation framework."
         )
         return
+
+    def _fetch_run_detail(run_id: str) -> dict | None:
+        try:
+            resp = httpx.get(endpoints.endpoint(f"/evaluations/{run_id}"), timeout=10.0)
+            if resp.status_code == 200 and isinstance(resp.json(), dict):
+                return resp.json()
+        except Exception:
+            pass
+        return db.get_evaluation_run(run_id) if db is not None else None
 
     # Categorize runs by eval_type
     ret_runs = [r for r in runs if r["eval_type"] == "retrieval"]
@@ -157,10 +206,10 @@ def render_evaluation_view(backend_url: str, settings: Settings) -> None:
     ver_runs = [r for r in runs if r["eval_type"] == "verification"]
     rep_runs = [r for r in runs if r["eval_type"] == "report"]
 
-    latest_ret = db.get_evaluation_run(ret_runs[0]["run_id"]) if ret_runs else None
-    latest_calc = db.get_evaluation_run(calc_runs[0]["run_id"]) if calc_runs else None
-    latest_ver = db.get_evaluation_run(ver_runs[0]["run_id"]) if ver_runs else None
-    latest_rep = db.get_evaluation_run(rep_runs[0]["run_id"]) if rep_runs else None
+    latest_ret = _fetch_run_detail(ret_runs[0]["run_id"]) if ret_runs else None
+    latest_calc = _fetch_run_detail(calc_runs[0]["run_id"]) if calc_runs else None
+    latest_ver = _fetch_run_detail(ver_runs[0]["run_id"]) if ver_runs else None
+    latest_rep = _fetch_run_detail(rep_runs[0]["run_id"]) if rep_runs else None
 
     # Overview KPI Banner
     st.markdown("### 📊 System Reliability & Quality Scorecard")
@@ -482,7 +531,7 @@ def render_evaluation_view(backend_url: str, settings: Settings) -> None:
         )
         selected_run_id = run_options[selected_label]
 
-        sel_run = db.get_evaluation_run(selected_run_id)
+        sel_run = _fetch_run_detail(selected_run_id)
         if sel_run:
             st.markdown(
                 f"**Run Status**: `{sel_run['status']}` | **Cases**: `{sel_run['passed_cases']}/{sel_run['total_cases']} passed` | **Duration**: `{sel_run.get('duration_ms', 0.0):.2f} ms`"
@@ -500,7 +549,22 @@ def render_evaluation_view(backend_url: str, settings: Settings) -> None:
                 else (True if filter_passed == "Passed Only" else False)
             )
 
-            cases = db.get_evaluation_case_results(selected_run_id, passed=pass_val)
+            cases: list[dict] = []
+            cases_loaded = False
+            try:
+                c_params = {} if pass_val is None else {"passed": pass_val}
+                c_resp = httpx.get(
+                    endpoints.endpoint(f"/evaluations/{selected_run_id}/cases"),
+                    params=c_params,
+                    timeout=10.0,
+                )
+                if c_resp.status_code == 200 and isinstance(c_resp.json(), list):
+                    cases = c_resp.json()
+                    cases_loaded = True
+            except Exception:
+                cases_loaded = False
+            if not cases_loaded and db is not None:
+                cases = db.get_evaluation_case_results(selected_run_id, passed=pass_val)
             if cases:
                 case_table = []
                 for c in cases:
@@ -521,7 +585,9 @@ def render_evaluation_view(backend_url: str, settings: Settings) -> None:
                 st.info("No matching test case results found.")
 
             # Issues for run
-            issues = db.get_evaluation_issues(selected_run_id)
+            issues = sel_run.get("issues") or (
+                db.get_evaluation_issues(selected_run_id) if db is not None else []
+            )
             if issues:
                 st.markdown("##### Recorded Diagnostic Issues")
                 for iss in issues:

@@ -91,6 +91,18 @@ class Settings(BaseSettings):
         default=10 * 1024 * 1024,
         description="Maximum permissible request body payload size in bytes (default: 10MB)",
     )
+    RATE_LIMIT_ENABLED: bool = Field(
+        default=True,
+        description="Enable per-client sliding-window HTTP rate limiting on non-liveness routes",
+    )
+    RATE_LIMIT_REQUESTS_PER_MINUTE: int = Field(
+        default=300,
+        description="Maximum requests per minute allowed per client IP before returning HTTP 429",
+    )
+    MAX_CONCURRENT_HEAVY_JOBS: int = Field(
+        default=2,
+        description="Maximum simultaneous compute/memory-heavy research, RAG, or ingestion jobs",
+    )
 
     # =========================================================================
     # 3. Frontend Connection Settings
@@ -462,6 +474,14 @@ class Settings(BaseSettings):
             )
         return v
 
+    @field_validator("RATE_LIMIT_REQUESTS_PER_MINUTE", "MAX_CONCURRENT_HEAVY_JOBS")
+    @classmethod
+    def validate_positive_limits(cls, v: int, info: Any) -> int:
+        """Ensure operational rate and concurrency limits are strictly positive."""
+        if v < 1:
+            raise ValueError(f"{info.field_name} must be >= 1, got {v}")
+        return v
+
     @field_validator("EMBEDDING_DIMENSION")
     @classmethod
     def validate_embedding_dimension(cls, v: int) -> int:
@@ -668,6 +688,12 @@ def validate_startup_configuration(
             warnings.append(
                 "SEC_USER_AGENT uses a placeholder identity. Set a genuine institutional contact in .env before live SEC calls."
             )
+
+    # 2b. Disabled LLM provider advisory
+    if str(cfg.LLM_PROVIDER).strip().lower() in ("disabled", "none", "unavailable"):
+        warnings.append(
+            "LLM_PROVIDER=disabled: generative AI synthesis is disabled; deterministic calculations, retrieval, verification, and pre-audited demo briefs remain operational."
+        )
 
     # 3. Runtime paths and directory writability checks
     runtime_paths = cfg.resolve_runtime_paths()

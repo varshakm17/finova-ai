@@ -199,6 +199,7 @@ python -m evaluation.run_evaluation --eval-type all
 ## 📚 Technical Documentation Index
 
 - [Runtime Configuration and Deployment](docs/runtime-configuration-and-deployment.md) — Runtime stabilization, configuration management, and deployment reliability.
+- [Free-Tier Public Cloud Deployment](docs/free-cloud-deployment.md) — ₹0 hosting guide for Render (FastAPI) and Streamlit Community Cloud.
 - [Final System Validation and Launch Guide](docs/final-system-validation-and-launch.md) — Complete launch and operations guide.
 - [Architecture and Methodology](docs/portfolio/architecture-and-methodology.md) — Multi-agent topology and financial ratio methodology.
 - [Real-World Validation and Deployment](docs/real-world-validation-and-deployment.md) — SEC 10-K benchmark and deployment readiness.

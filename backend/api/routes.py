@@ -12,6 +12,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -176,11 +178,46 @@ _rag_service = RAGService(
     verification_service=_verification_service,
     database=_db,
     settings=_settings,
+    hybrid_search_service=_hybrid_search_service,
+    reranker=_reranker,
 )
 
 # In-flight guard against duplicate concurrent report-generation requests
 _active_report_requests_lock = threading.Lock()
 _active_report_requests: set[str] = set()
+
+# Global concurrency cap for memory/CPU-heavy endpoints (important on 512MB free hosts)
+_heavy_job_lock = threading.Lock()
+_active_heavy_jobs = 0
+
+
+@contextmanager
+def _heavy_job_slot(request: Request | None = None) -> Generator[None, None, None]:
+    """Acquire a bounded heavy-execution slot or fail fast with HTTP 503."""
+    global _active_heavy_jobs
+    app_settings = (
+        getattr(request.app.state, "settings", None)
+        if request is not None and hasattr(request, "app")
+        else None
+    )
+    cfg = app_settings or get_settings()
+    max_jobs = max(1, int(getattr(cfg, "MAX_CONCURRENT_HEAVY_JOBS", 2)))
+
+    with _heavy_job_lock:
+        if _active_heavy_jobs >= max_jobs:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    f"Server is busy processing {max_jobs} concurrent research/ingestion job(s). "
+                    "Please retry shortly."
+                ),
+            )
+        _active_heavy_jobs += 1
+    try:
+        yield
+    finally:
+        with _heavy_job_lock:
+            _active_heavy_jobs = max(0, _active_heavy_jobs - 1)
 
 
 def _resolve_git_commit_short() -> str:
@@ -215,7 +252,9 @@ def _probe_llm_status(provider: Any, settings: Any) -> dict[str, Any]:
     """Non-blocking probe of configured LLM provider availability."""
     provider_name = getattr(provider, "provider_name", settings.LLM_PROVIDER)
     model_name = getattr(provider, "model_name", settings.OLLAMA_MODEL)
-    is_mock = str(provider_name).lower() == "mock"
+    pname_lower = str(provider_name).lower()
+    is_mock = pname_lower == "mock"
+    is_disabled = pname_lower in ("disabled", "none", "unavailable")
     reachable = False
     model_available: bool | None = None
     try:
@@ -225,19 +264,38 @@ def _probe_llm_status(provider: Any, settings: Any) -> dict[str, Any]:
     except Exception:
         reachable = False
 
+    if reachable:
+        llm_status = "Healthy"
+        notice = None
+    elif is_disabled:
+        llm_status = "Disabled"
+        notice = (
+            "Generative LLM synthesis is disabled (LLM_PROVIDER=disabled). "
+            "Deterministic financial calculations, retrieval, verification, and pre-audited demo briefs remain operational."
+        )
+    elif is_mock:
+        llm_status = "Mock"
+        notice = "Mock LLM provider is active in non-healthy state."
+    else:
+        llm_status = "Unavailable"
+        notice = (
+            "Local LLM provider is not reachable. Offline deterministic workflows, "
+            "verification, and mock-mode remain operational; live Ollama synthesis is unavailable."
+        )
+
     return {
-        "status": "Healthy" if reachable else ("Mock" if is_mock else "Unavailable"),
+        "status": llm_status,
         "optional": True,
         "provider": provider_name,
         "provider_class": type(provider).__name__,
         "model_name": model_name,
-        "base_url": getattr(provider, "base_url", settings.OLLAMA_BASE_URL),
+        "base_url": None
+        if is_disabled
+        else getattr(provider, "base_url", settings.OLLAMA_BASE_URL),
         "reachable": reachable,
         "model_available": model_available,
         "timeout_seconds": getattr(settings, "LLM_REQUEST_TIMEOUT", 60.0),
-        "notice": None
-        if reachable
-        else "Local LLM provider is not reachable. Offline deterministic workflows, verification, and mock-mode remain operational; live Ollama synthesis is unavailable.",
+        "notice": notice,
     }
 
 
@@ -386,7 +444,9 @@ def _evaluate_system_diagnostics(request: Request | None = None) -> dict[str, An
             "user_agent_valid": True,
             "is_placeholder": is_placeholder,
             "declared_user_agent": mask_user_agent(settings.SEC_USER_AGENT),
-            "filings_cache_directory": str(filings_dir),
+            "filings_cache_directory": "[redacted_in_production]"
+            if settings.APP_ENV == "production"
+            else str(filings_dir),
             "cache_writable": filings_dir.exists(),
             "fair_access_rps": 8.0,
         }
@@ -1157,6 +1217,7 @@ def get_metric_history(
     tags=["Document Ingestion"],
 )
 def ingest_filing(
+    request: Request,
     ticker: str,
     accession_number: str,
     force_refresh: bool = Query(
@@ -1167,11 +1228,12 @@ def ingest_filing(
     clean_ticker = normalize_ticker(ticker)
     clean_accn = accession_number.strip()
 
-    result = _ingestion_service.ingest_filing(
-        ticker=clean_ticker,
-        accession_number=clean_accn,
-        force_refresh=force_refresh,
-    )
+    with _heavy_job_slot(request):
+        result = _ingestion_service.ingest_filing(
+            ticker=clean_ticker,
+            accession_number=clean_accn,
+            force_refresh=force_refresh,
+        )
 
     if result.processing_status == "failed":
         if "not found" in (result.error or "").lower():
@@ -2131,10 +2193,13 @@ def get_reranker_status() -> RerankerStatusResponse:
     description="Synthesize an evidence-backed financial research answer using retrieved SEC filing passages and deterministic calculation receipts.",
     tags=["Grounded Financial RAG & LLM"],
 )
-def ask_financial_question(request: RAGRequest) -> RAGAnswer:
+def ask_financial_question(raw_request: Request, request: RAGRequest) -> RAGAnswer:
     """Execute evidence-grounded RAG query."""
     try:
-        return _rag_service.ask(request)
+        with _heavy_job_slot(raw_request):
+            return _rag_service.ask(request)
+    except HTTPException:
+        raise
     except (DatabaseLockError, DatabaseCorruptionError):
         raise
     except Exception as exc:
@@ -2262,11 +2327,16 @@ def verify_research_answer(answer_id: str) -> VerificationRun:
     description="Run the LangGraph multi-agent orchestration graph across Supervisor, Research, Financial Analyst, RAG, and Verification agents.",
     tags=["Multi-Agent Orchestration"],
 )
-def run_agent_workflow(request: AgentRunRequest) -> AgentRunResponse:
+def run_agent_workflow(
+    raw_request: Request, request: AgentRunRequest
+) -> AgentRunResponse:
     """Execute multi-agent research workflow on the financial question."""
     try:
-        engine = get_orchestration_engine()
-        return engine.run(request)
+        with _heavy_job_slot(raw_request):
+            engine = get_orchestration_engine()
+            return engine.run(request)
+    except HTTPException:
+        raise
     except (DatabaseLockError, DatabaseCorruptionError):
         raise
     except ValueError as exc:
@@ -2327,6 +2397,7 @@ def list_agent_workflows(
     tags=["Financial Research Reports"],
 )
 def generate_research_report(
+    raw_request: Request,
     request: ReportGenerationRequest,
 ) -> ReportGenerationResponse:
     """Execute end-to-end autonomous financial research brief generation with duplicate-request protection."""
@@ -2349,8 +2420,11 @@ def generate_research_report(
         _active_report_requests.add(req_fingerprint)
 
     try:
-        engine = get_orchestration_engine()
-        return engine.run_report(request)
+        with _heavy_job_slot(raw_request):
+            engine = get_orchestration_engine()
+            return engine.run_report(request)
+    except HTTPException:
+        raise
     except (DatabaseLockError, DatabaseCorruptionError):
         raise
     except ValueError as exc:
