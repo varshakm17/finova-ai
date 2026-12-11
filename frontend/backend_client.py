@@ -27,6 +27,31 @@ DEFAULT_LOCAL_HOST = "127.0.0.1"
 DEFAULT_LOCAL_PORT = 8000
 DEFAULT_API_PREFIX = "/api/v1"
 DEFAULT_CONNECT_TIMEOUT = 3.0
+REMOTE_COLD_START_TIMEOUT = 12.0
+
+
+def _read_streamlit_secret(key: str) -> str | None:
+    """Safely inspect st.secrets without failing outside Streamlit or when unconfigured."""
+    try:
+        import streamlit as st
+
+        secrets = getattr(st, "secrets", None)
+        if secrets is not None and key in secrets:
+            val = secrets.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    except Exception:
+        return None
+    return None
+
+
+def is_remote_backend(endpoints: BackendEndpoints) -> bool:
+    """Return True when endpoints target a remote non-localhost deployment."""
+    parsed = urlparse(endpoints.base_url)
+    host = (parsed.hostname or "").strip().lower()
+    if host in ("127.0.0.1", "localhost", "::1", ""):
+        return False
+    return endpoints.configured_from != "default" or parsed.scheme == "https"
 
 
 @dataclass
@@ -93,6 +118,9 @@ def resolve_backend_endpoints(
     elif os.environ.get("BACKEND_API_URL") and os.environ["BACKEND_API_URL"].strip():
         raw_url = os.environ["BACKEND_API_URL"].strip()
         source = "environment"
+    elif secret_url := _read_streamlit_secret("BACKEND_API_URL"):
+        raw_url = secret_url
+        source = "streamlit_secrets"
     elif cfg.BACKEND_API_URL and cfg.BACKEND_API_URL.strip():
         raw_url = cfg.BACKEND_API_URL.strip()
         source = "settings"
@@ -183,10 +211,15 @@ def check_backend_health(
         if isinstance(endpoints, BackendEndpoints)
         else resolve_backend_endpoints(endpoints)
     )
+    effective_timeout = (
+        REMOTE_COLD_START_TIMEOUT
+        if timeout == DEFAULT_CONNECT_TIMEOUT and is_remote_backend(resolved)
+        else timeout
+    )
 
     # 1. Try deep diagnostics endpoint
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=effective_timeout) as client:
             resp = client.get(resolved.health_url)
             if resp.status_code == 200:
                 data = resp.json()
@@ -458,9 +491,14 @@ def fetch_backend_readiness(
         if isinstance(endpoints, BackendEndpoints)
         else resolve_backend_endpoints(endpoints)
     )
+    effective_timeout = (
+        REMOTE_COLD_START_TIMEOUT
+        if timeout == DEFAULT_CONNECT_TIMEOUT and is_remote_backend(resolved)
+        else timeout
+    )
     ready_url = resolved.endpoint("/health/ready")
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=effective_timeout) as client:
             resp = client.get(ready_url)
     except httpx.ConnectError:
         return (

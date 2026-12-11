@@ -7,7 +7,11 @@ memory exhaustion attacks via chunked, streamed, or spoofed HTTP requests.
 from __future__ import annotations
 
 import json
-from typing import Any, Callable
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from typing import Any
 
 
 class PayloadTooLargeError(Exception):
@@ -158,3 +162,108 @@ class RequestBodyLimitMiddleware:
                 "body": payload,
             }
         )
+
+
+class RateLimitMiddleware:
+    """Thread-safe per-client-IP sliding-window HTTP rate limiter for public endpoints.
+
+    Health/liveness/readiness probes remain exempt so platform monitors cannot be blocked.
+    """
+
+    _EXEMPT_PATHS = frozenset(
+        {
+            "/",
+            "/health",
+            "/health/live",
+            "/api/v1/health",
+            "/api/v1/health/live",
+            "/api/v1/health/ready",
+        }
+    )
+
+    def __init__(
+        self,
+        app: Any,
+        requests_per_minute: int = 300,
+        window_seconds: float = 60.0,
+    ) -> None:
+        self.app = app
+        self.requests_per_minute = max(1, int(requests_per_minute))
+        self.window_seconds = float(window_seconds)
+        self._buckets: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _extract_client_ip(scope: dict[str, Any]) -> str:
+        headers = dict(scope.get("headers", []))
+        xff = headers.get(b"x-forwarded-for")
+        if xff:
+            first_ip = xff.decode("latin1", errors="ignore").split(",")[0].strip()
+            if first_ip:
+                return first_ip
+        client = scope.get("client")
+        if isinstance(client, (tuple, list)) and client:
+            return str(client[0])
+        return "unknown"
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Any],
+        send: Callable[[dict[str, Any]], Any],
+    ) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        if path in self._EXEMPT_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        client_ip = self._extract_client_ip(scope)
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+
+        retry_after = 1
+        limited = False
+        with self._lock:
+            bucket = self._buckets.get(client_ip)
+            if bucket is None:
+                bucket = deque()
+                self._buckets[client_ip] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.requests_per_minute:
+                oldest = bucket[0]
+                retry_after = max(1, int(self.window_seconds - (now - oldest)) + 1)
+                limited = True
+            else:
+                bucket.append(now)
+
+        if limited:
+            payload = json.dumps(
+                {
+                    "error": True,
+                    "status_code": 429,
+                    "message": "Rate limit exceeded. Please wait before sending additional requests.",
+                    "path": path,
+                }
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 429,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(payload)).encode("ascii")),
+                        (b"retry-after", str(retry_after).encode("ascii")),
+                        (b"x-content-type-options", b"nosniff"),
+                        (b"x-frame-options", b"DENY"),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": payload})
+            return
+
+        await self.app(scope, receive, send)

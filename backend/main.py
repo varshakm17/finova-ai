@@ -16,7 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from backend.api.middleware import RequestBodyLimitMiddleware
+from backend.api.middleware import RateLimitMiddleware, RequestBodyLimitMiddleware
 from backend.api.routes import router as api_router
 from backend.data.sec_client import is_placeholder_user_agent
 from backend.data.storage import Database, DatabaseCorruptionError, DatabaseLockError
@@ -149,12 +149,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
 
     # 5. Optional Service Diagnostics
-    logger.info(
-        "[INIT] LLM Provider configured: '%s' (model: %s, base_url: %s)",
-        settings.LLM_PROVIDER,
-        settings.OLLAMA_MODEL,
-        settings.OLLAMA_BASE_URL,
-    )
+    if str(settings.LLM_PROVIDER).strip().lower() in ("disabled", "none", "unavailable"):
+        logger.info(
+            "[INIT] LLM Provider configured: '%s' (generative synthesis disabled; deterministic workflows active)",
+            settings.LLM_PROVIDER,
+        )
+    else:
+        logger.info(
+            "[INIT] LLM Provider configured: '%s' (model: %s, base_url: %s)",
+            settings.LLM_PROVIDER,
+            settings.OLLAMA_MODEL,
+            settings.OLLAMA_BASE_URL,
+        )
     logger.info(
         "[INIT] Vector Index Backend: '%s' (embedding model: %s)",
         settings.EMBEDDING_BACKEND,
@@ -236,8 +242,13 @@ def create_application(custom_settings: Settings | None = None) -> FastAPI:
     )
 
     # -------------------------------------------------------------------------
-    # Request Payload Size Enforcement (ASGI Layer)
+    # Request Payload Size & Public Rate-Limit Enforcement (ASGI Layer)
     # -------------------------------------------------------------------------
+    if getattr(settings, "RATE_LIMIT_ENABLED", True):
+        app.add_middleware(
+            RateLimitMiddleware,
+            requests_per_minute=getattr(settings, "RATE_LIMIT_REQUESTS_PER_MINUTE", 300),
+        )
     app.add_middleware(
         RequestBodyLimitMiddleware,
         max_bytes=settings.MAX_REQUEST_BODY_BYTES,

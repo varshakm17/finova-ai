@@ -148,6 +148,7 @@ from frontend.backend_client import (
     classify_verification_status,
     fetch_backend_readiness,
     fetch_report,
+    is_remote_backend,
     list_reports,
     resolve_backend_endpoints,
     submit_report_request,
@@ -228,17 +229,27 @@ def main() -> None:
             "SEC queries require a declared User-Agent. Configure your identifier in `.env` "
             "prior to making live SEC requests."
         )
+        st.markdown("---")
+        st.markdown("**Educational Notice**")
+        st.caption(
+            "Finova AI is an educational financial research tool, not financial, "
+            "investment, tax, or legal advice."
+        )
 
     # Main Header
     st.markdown(
         """
         <div class="finova-header">
             <h1>Finova AI</h1>
-            <p>Multi-Agent Financial Research and Intelligence System</p>
+            <p>Multi-Agent Financial Research and Intelligence System · Educational Research Tool (Not Financial Advice)</p>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    if is_remote_backend(endpoints) and not runtime_status["process_alive"]:
+        st.info(
+            "Remote cloud backend is waking up or currently unavailable (free-tier instances sleep after inactivity and may take 30–60s to start). Refresh shortly if needed."
+        )
 
     # -------------------------------------------------------------------------
     # View 1: Overview
@@ -915,14 +926,19 @@ def main() -> None:
                             agent_res = resp.json()
                         else:
                             st.warning(
-                                f"Backend HTTP {resp.status_code}: {resp.text}. Falling back to direct engine."
+                                f"Backend HTTP {resp.status_code}: {resp.text}."
                             )
                     except Exception as exc:
-                        st.info(
-                            f"Backend offline ({exc}). Executing directly via Finova orchestration engine."
-                        )
+                        if is_remote_backend(endpoints):
+                            st.error(
+                                f"Remote backend is unavailable ({exc}). Multi-agent execution is disabled locally in cloud UI mode."
+                            )
+                        else:
+                            st.info(
+                                f"Backend offline ({exc}). Executing directly via Finova orchestration engine."
+                            )
 
-                    if agent_res is None:
+                    if agent_res is None and not is_remote_backend(endpoints):
                         try:
                             from backend.agents.agent_models import AgentRunRequest
                             from backend.orchestration.graph import (

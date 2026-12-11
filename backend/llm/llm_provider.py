@@ -188,3 +188,39 @@ class MockLLMProvider(LLMProvider):
             "status": "healthy" if self._is_healthy else "unhealthy",
             "is_mock": True,
         }
+
+
+class DisabledLLMProvider(LLMProvider):
+    """Explicit non-generative provider used when generative AI is disabled (e.g. CPU-only free cloud)."""
+
+    @property
+    def provider_name(self) -> str:
+        return "disabled"
+
+    @property
+    def model_name(self) -> str:
+        return "disabled"
+
+    def health_check(self) -> bool:
+        return False
+
+    def generate(
+        self,
+        prompt: str,
+        system_prompt: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> LLMGenerationResponse:
+        raise RuntimeError(
+            "Generative LLM synthesis is disabled in this environment (LLM_PROVIDER=disabled). "
+            "Deterministic calculations, retrieval, verification, and pre-audited briefs remain available."
+        )
+
+    def get_model_info(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider_name,
+            "model": self.model_name,
+            "status": "disabled",
+            "available": False,
+            "notice": "Generative AI is disabled; deterministic financial calculations and verification remain operational.",
+        }

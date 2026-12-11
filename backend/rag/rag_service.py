@@ -54,17 +54,19 @@ class RAGService:
         verification_service: VerificationService | None = None,
         database: Database | None = None,
         settings: Settings | None = None,
+        hybrid_search_service: HybridSearchService | None = None,
+        reranker: CrossEncoderReranker | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.db = database or Database()
         self.doc_storage = DocumentStorage(db=self.db)
         self.llm_provider = llm_provider or get_llm_provider(settings=self.settings)
 
-        self.hybrid_search = HybridSearchService(
+        self.hybrid_search = hybrid_search_service or HybridSearchService(
             document_storage=self.doc_storage,
             settings=self.settings,
         )
-        self.reranker = CrossEncoderReranker(settings=self.settings)
+        self.reranker = reranker or CrossEncoderReranker(settings=self.settings)
         self.validator = EvidenceQualityValidator(
             document_storage=self.doc_storage,
             settings=self.settings,
