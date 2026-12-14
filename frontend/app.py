@@ -201,7 +201,12 @@ def main() -> None:
         else:
             st.caption(f"Target: `{endpoints.health_url}`")
             st.caption(f"Status: {runtime_status['summary'][:100]}")
-            st.caption(f"Run `uvicorn backend.main:app` on port {settings.PORT}")
+            if is_remote_backend(endpoints):
+                st.caption(
+                    "Free-tier cloud backend sleeps after inactivity (~45–60s cold start). Refresh shortly."
+                )
+            else:
+                st.caption(f"Run `uvicorn backend.main:app` on port {settings.PORT}")
 
         st.markdown("---")
 
@@ -275,7 +280,9 @@ def main() -> None:
                     f"UI Only ({settings.APP_ENV.upper()})"
                 )
                 runtime_desc = html.escape(
-                    f"Backend API unreachable at {endpoints.base_url}; start FastAPI to enable live diagnostics and research execution."
+                    f"Remote backend at {endpoints.base_url} is waking up or unreachable; refresh in ~30–60s."
+                    if is_remote_backend(endpoints)
+                    else f"Backend API unreachable at {endpoints.base_url}; start FastAPI to enable live diagnostics and research execution."
                 )
             st.markdown(
                 f"""

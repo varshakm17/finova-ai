@@ -27,7 +27,7 @@ DEFAULT_LOCAL_HOST = "127.0.0.1"
 DEFAULT_LOCAL_PORT = 8000
 DEFAULT_API_PREFIX = "/api/v1"
 DEFAULT_CONNECT_TIMEOUT = 3.0
-REMOTE_COLD_START_TIMEOUT = 12.0
+REMOTE_COLD_START_TIMEOUT = 65.0
 
 
 def _read_streamlit_secret(key: str) -> str | None:
@@ -246,7 +246,7 @@ def check_backend_health(
         )
     except httpx.TimeoutException:
         error_msg = (
-            f"Connection timed out ({timeout}s) contacting {resolved.health_url}."
+            f"Connection timed out ({effective_timeout:.0f}s) contacting {resolved.health_url}."
         )
     except Exception as exc:
         error_msg = f"Health check failed: {exc}"
@@ -510,7 +510,7 @@ def fetch_backend_readiness(
         return (
             False,
             None,
-            f"Readiness probe timed out ({timeout}s) contacting {ready_url}.",
+            f"Readiness probe timed out ({effective_timeout:.0f}s) contacting {ready_url}.",
         )
     except Exception as exc:
         return False, None, f"Readiness probe failed: {exc}"
